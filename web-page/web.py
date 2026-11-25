@@ -4,11 +4,13 @@ app = Flask(__name__)
 
 ROWS = [
     "Строка 1", "Строка 2", "Строка 3", "Строка 4", "Строка 5",
+    "Строка 6", "Строка 7", "Строка 8", "Строка 9", "Строка 10", 
     "Строка 6", "Строка 7", "Строка 8", "Строка 9", "Строка 10",
 ]
 
 # Состояние на сервере: список строк и текущий вид ("list" или "hello")
 state = {"rows": ROWS[:], "view": "list"}
+add_active = True
 
 PAGE = """<!DOCTYPE html>
 <html lang="ru">
@@ -35,22 +37,57 @@ PAGE = """<!DOCTYPE html>
 
             
             <div class="content-area">
-                {% if view == 'page2' %}
-                    <div class="hello-world">hello world</div>
-                {% else %}
-                    <div class="scroll-container">
-                        {% for row in rows %}
-                            <div class="item-block">
-                                <span class="item-text">{{ row }}</span>
-                                <form method="post" action="{{ url_for('delete_row') }}">
-                                    <input type="hidden" name="idx" value="{{ loop.index0 }}">
-                                    <button type="submit" class="delete-button">x</button>
-                                </form>
+
+
+
+                {% if view == 'page1' %}
+                    <div class="table_background">
+                        <div class="scroll-container">
+                            <div class="table-header">
+                                <span class="col">Колонка 1</span>
+                                <span class="col">Колонка 2</span>
+                                <span class="col">Колонка 3</span>
+                                <span class="col">Колонка 4</span>
+                                <span class="col col-action"></span>
+                                <span class="col">Колонка 6</span>
+                                <span class="col col-action"></span>
                             </div>
-                        {% endfor %}
+                            {% for row in rows %}
+                                <div class="item-block">
+                                    <span class="col">{{ row[0] }}</span>
+                                    <span class="col">{{ row[1] }}</span>
+                                    <span class="col">{{ row[2] }}</span>
+                                    <span class="col">{{ row[3] }}</span>
+                                    <span class="col">{{ row[4] }}</span>
+                                    <form class="col col-action" method="post" action="{{ url_for('delete_row') }}">
+                                        <input type="hidden" name="idx" value="{{ loop.index0 }}">
+                                        <button type="submit" class="delete-button">x</button>
+                                    </form></span>
+                                    <span class="col">{{ row[6] }}</span>
+                                    <form class="col col-action" method="post" action="{{ url_for('delete_row') }}">
+                                        <input type="hidden" name="idx" value="{{ loop.index0 }}">
+                                        <button type="submit" class="delete-button">x</button>
+                                    </form>
+                                </div>
+                            {% endfor %}
+
+                        </div>
                     </div>
+
+
+
+                {% elif view == 'page2'%}
+                    <div class="hello-world">hello world</div>
                 {% endif %}
             </div>
+
+            {% if view == 'page1' and add_active == 'True'%}
+                <div class="p1-add-page">
+                    <p><label>
+                        <input type="checkbox" name="control_state">
+                    </label></p>
+                </div>
+            {% endif %}
 
         </div>
     </div>
