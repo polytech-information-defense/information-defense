@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "filter": [],
+  "dnat": [],
+  "snat": [],
+  "conntrack": {
+    "enabled": false,
+    "timeouts": {
+      "tcp_established": 3600,
+      "tcp_other": 120,
+      "tcp_syn": 5,
+      "udp": 60,
+      "icmp": 30
+    },
+    "max_entries": 65536
+  }
+}
