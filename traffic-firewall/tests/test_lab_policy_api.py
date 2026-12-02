@@ -21,6 +21,7 @@ class TestLabPolicyApi(unittest.TestCase):
         self.config = ConfigManager(str(self.policy_file))
         self.engine = PolicyEngine()
         self.journal = Mock()
+        self.journal.lost_packet_records = 0
         self.api_socket = Path(directory.name) / 'filter.sock'
         self.api = self.make_api()
         self.rule = {
@@ -210,20 +211,24 @@ class TestLabPolicyApi(unittest.TestCase):
 
     def test_controlled_mode_starts_closed_and_accepts_only_integrity_commands(self):
         status = {'id': 'status', 'command': 'get_status', 'params': {}}
-        self.assertEqual(self.api.request(status)['result'], {'emergency': False, 'version': 1})
+        normal = {'emergency': False, 'version': 1, 'lost_packet_records': 0,
+                  'parse_errors': {'port1': 0, 'port2': 0}}
+        emergency = {**normal, 'emergency': True}
+        self.assertEqual(self.api.request(status)['result'], normal)
         request = {'id': 'probe', 'command': 'set_emergency', 'params': {'enabled': False},
                    'ctx': {'subsystem': 'integrity'}}
         self.assertEqual(self.api.request(request)['error']['code'], 'invalid_state')
 
         self.api = self.make_api(integrity_controlled=True)
-        self.assertEqual(self.api.request(status)['result'], {'emergency': True, 'version': 1})
+        self.assertEqual(self.api.request(status)['result'], emergency)
         self.assertEqual(self.api.request(dict(request, ctx={'role': 'rw'}))['error']['code'], 'forbidden')
         self.assertEqual(self.api.request(dict(request, params={'enabled': 0}))['error']['code'], 'invalid_params')
-        self.assertEqual(self.api.request(status)['result'], {'emergency': True, 'version': 1})
+        self.assertEqual(self.api.request(status)['result'], emergency)
         self.assertEqual(self.api.request(request)['result'], {'enabled': False})
-        self.assertEqual(self.api.request(status)['result'], {'emergency': False, 'version': 1})
+        self.assertEqual(self.api.request(status)['result'], normal)
         self.assertEqual(self.api.request(dict(request, params={'enabled': True}))['result'], {'enabled': True})
-        self.assertEqual(self.api.request(status)['result'], {'emergency': True, 'version': 1})
+        self.journal.lost_packet_records = 7
+        self.assertEqual(self.api.request(status)['result'], {**emergency, 'lost_packet_records': 7})
         self.journal.enqueue.assert_not_called()
 
     @unittest.skipUnless(find_spec('scapy'), 'Scapy требуется для проверки обработки кадров')
@@ -237,6 +242,7 @@ class TestLabPolicyApi(unittest.TestCase):
         daemon = FirewallDaemon({'port1': 'left', 'port2': 'right'}, self.policy_file, self.api_socket,
                                 self.api_socket.with_name('log.sock'), integrity_controlled=True)
         egress = Mock()
+        egress.mtu.return_value = 1500
         daemon.packet_handlers['port2'] = egress
         frame = bytes(Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02') /
                       IP(src='192.0.2.1', dst='192.0.2.2') / UDP(sport=12345, dport=9000) / b'lab')

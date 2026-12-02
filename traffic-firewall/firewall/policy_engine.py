@@ -2,11 +2,14 @@
 Движок фильтрации, NAT и контроля состояний (ФЛТ, НАТ, СОС, СТР).
 """
 
-import time
 import ipaddress
+import json
 import logging
+import time
+from collections.abc import Callable, Iterator
+from hashlib import blake2s
 from typing import Dict, List, Optional, Tuple, Any
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 
 logger = logging.getLogger(__name__)
@@ -25,6 +28,10 @@ class NatAction(Enum):
     SKIP = "skip"
 
 
+class NatTranslationError(RuntimeError):
+    """Подходящее правило NAT нельзя применить для этого выхода."""
+
+
 @dataclass
 class MatchCriteria:
     """Критерии отбора пакетов (СТР-05, ФЛТ-04)."""
@@ -34,8 +41,8 @@ class MatchCriteria:
     src_ip: Optional[str] = None  # CIDR или IP
     dst_ip: Optional[str] = None
     proto: Optional[str] = None  # tcp, udp, icmp или номер
-    src_port: Optional[int] = None
-    dst_port: Optional[int] = None
+    src_port: Optional[int | list[int]] = None
+    dst_port: Optional[int | list[int]] = None
     icmp_type: Optional[int] = None
     icmp_code: Optional[int] = None
 
@@ -53,6 +60,13 @@ class FilterRule:
     log: bool = False
     comment: str = ""
 
+    def validate_jump(self) -> None:
+        if self.action is Action.JUMP:
+            if type(self.jump_to) is not int or self.jump_to <= self.id:
+                raise ValueError(f'jump_to для правила {self.id} должен быть целым числом больше номера правила')
+        elif self.jump_to is not None:
+            raise ValueError('jump_to допустим только для действия jump')
+
 
 @dataclass
 class DnatRule:
@@ -62,7 +76,7 @@ class DnatRule:
     criteria: MatchCriteria = field(default_factory=MatchCriteria)
     action: NatAction = NatAction.TRANSLATE
     to_ip: Optional[str] = None
-    to_port: Optional[int] = None
+    to_port: Optional[int | list[int]] = None
     comment: str = ""
 
 
@@ -74,7 +88,7 @@ class SnatRule:
     criteria: MatchCriteria = field(default_factory=MatchCriteria)
     action: NatAction = NatAction.TRANSLATE
     to_ip: Optional[str] = None
-    to_port: Optional[int] = None
+    to_port: Optional[int | list[int]] = None
     comment: str = ""
     out_ifaces: List[str] = field(default_factory=list)
 
@@ -119,6 +133,7 @@ class ParsedPacket:
     tcp_seq: int = 0
     tcp_ack: int = 0
     tcp_payload_bytes: int = 0
+    icmp_id: Optional[int] = None
 
 
 @dataclass
@@ -187,10 +202,14 @@ class PolicyEngine:
                 return False
 
         # Проверка портов (только для TCP/UDP)
-        if criteria.src_port and packet.src_port != criteria.src_port:
-            return False
-        if criteria.dst_port and packet.dst_port != criteria.dst_port:
-            return False
+        for port, required in ((packet.src_port, criteria.src_port), (packet.dst_port, criteria.dst_port)):
+            if required is None:
+                continue
+            if isinstance(required, list):
+                if port is None or not required[0] <= port <= required[1]:
+                    return False
+            elif port != required:
+                return False
 
         # Проверка ICMP типа и кода
         if criteria.icmp_type is not None and packet.icmp_type != criteria.icmp_type:
@@ -230,30 +249,78 @@ class PolicyEngine:
             logger.debug(f"Удалена устаревшая запись conntrack: {key}")
 
     def apply_dnat(self, packet: ParsedPacket) -> int:
+        if packet.src_ip is None:
+            return 0
         for rule in self.dnat_rules:
             if rule.active and self._matches_criteria(packet, rule.criteria):
                 if rule.action == NatAction.SKIP:
                     return 0
+                port = (next(self._nat_ports(packet, rule.to_port))
+                        if isinstance(rule.to_port, list) else rule.to_port)
                 if rule.to_ip is not None:
                     packet.dst_ip = rule.to_ip
-                if rule.to_port is not None:
-                    packet.dst_port = rule.to_port
+                if port is not None:
+                    packet.dst_port = port
                 return rule.id
         return 0
 
-    def apply_snat(self, packet: ParsedPacket, out_iface: Optional[str]) -> int:
+    def apply_snat(self, packet: ParsedPacket, out_iface: Optional[str], *,
+                   resolve_ip: Callable[[str], str | None] | None = None,
+                   port_available: Callable[[ParsedPacket, str], bool] | None = None) -> int:
+        if packet.src_ip is None:
+            return 0
         for rule in self.snat_rules:
             if rule.out_ifaces and out_iface not in rule.out_ifaces:
                 continue
             if rule.active and self._matches_criteria(packet, rule.criteria):
                 if rule.action == NatAction.SKIP:
                     return 0
-                if rule.to_ip is not None:
-                    packet.src_ip = rule.to_ip
-                if rule.to_port is not None:
-                    packet.src_port = rule.to_port
+                address = packet.src_ip if rule.to_ip is None else rule.to_ip
+                if address == 'iface':
+                    address = self._egress_ip(out_iface, resolve_ip)
+                port = rule.to_port
+                if isinstance(port, list):
+                    port = self._available_snat_port(packet, address, port, out_iface, port_available)
+                packet.src_ip = address
+                if port is not None:
+                    packet.src_port = port
                 return rule.id
         return 0
+
+    @staticmethod
+    def _nat_ports(packet: ParsedPacket, limits: list[int]) -> Iterator[int]:
+        low, high = limits
+        width = high - low + 1
+        flow = (packet.in_iface, packet.proto, packet.src_ip, packet.dst_ip, packet.src_port, packet.dst_port)
+        digest = blake2s(json.dumps(flow).encode('ascii'), digest_size=8).digest()
+        start = int.from_bytes(digest, 'big') % width
+        return (low + (start + index) % width for index in range(width))
+
+    @staticmethod
+    def _egress_ip(out_iface, resolve_ip):
+        try:
+            value = resolve_ip(out_iface) if out_iface is not None and resolve_ip is not None else None
+        except OSError as error:
+            raise NatTranslationError('Не удалось получить IPv4-адрес выходного интерфейса для SNAT') from error
+        if isinstance(value, str):
+            try:
+                address = ipaddress.IPv4Address(value)
+                if not address.is_unspecified:
+                    return str(address)
+            except ipaddress.AddressValueError:
+                pass
+        raise NatTranslationError('На выходном интерфейсе нет IPv4-адреса для SNAT')
+
+    def _available_snat_port(self, packet, address, limits, out_iface, port_available):
+        candidates = self._nat_ports(packet, limits)
+        if port_available is None:
+            return next(candidates)
+        if out_iface is not None:
+            for port in candidates:
+                candidate = replace(packet, src_ip=address, src_port=port)
+                if port_available(candidate, out_iface):
+                    return port
+        raise NatTranslationError('Диапазон портов SNAT исчерпан')
 
     def process_packet(self, packet: ParsedPacket, *, defer_snat=False) -> ProcessingResult:
         """
@@ -308,8 +375,9 @@ class PolicyEngine:
         dnat_rule_id = self.apply_dnat(packet)
 
         # Шаг 3: Применение политики фильтрации (ФЛТ-02)
+        minimum_rule_id = None
         for rule in self.filter_rules:
-            if not rule.active:
+            if not rule.active or (minimum_rule_id is not None and rule.id < minimum_rule_id):
                 continue
 
             if not self._matches_criteria(packet, rule.criteria):
@@ -327,19 +395,13 @@ class PolicyEngine:
                 )
 
             elif rule.action == Action.JUMP:
-                # Переход к правилу с номером >= jump_to (ФЛТ-09)
-                if rule.jump_to:
-                    for jump_rule in self.filter_rules:
-                        if jump_rule.id >= rule.jump_to:
-                            if self._matches_criteria(packet, jump_rule.criteria):
-                                return self._process_with_rule(packet, jump_rule, dnat_rule_id, defer_snat)
-                    # Если не найдено - удаление (ФЛТ-03)
-                    return ProcessingResult(
-                        action=Action.DROP,
-                        rule_id=0,
-                        dnat_rule_id=dnat_rule_id,
-                        modified_packet=packet
-                    )
+                # Продолжаем просмотр с наименьшего номера >= jump_to (ФЛТ-09).
+                try:
+                    rule.validate_jump()
+                except ValueError as error:
+                    logger.debug('Некорректный переход: %s', error)
+                    break
+                minimum_rule_id = rule.jump_to
 
             elif rule.action == Action.FORWARD:
                 return self._process_with_rule(packet, rule, dnat_rule_id, defer_snat)
@@ -415,6 +477,7 @@ class PolicyEngine:
 
     def add_filter_rule(self, rule: FilterRule) -> None:
         """Добавление правила фильтрации."""
+        rule.validate_jump()
         self.filter_rules.append(rule)
         self.filter_rules.sort(key=lambda r: r.id)
         self.policy_version += 1

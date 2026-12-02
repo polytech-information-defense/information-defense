@@ -13,6 +13,7 @@ PACKET_ADD_MEMBERSHIP = 1
 PACKET_MR_PROMISC = 1
 PACKET_IGNORE_OUTGOING = 23
 PACKET_OUTGOING = 4
+SIOCGIFMTU = 0x8921
 
 
 class PacketHandler:
@@ -44,7 +45,7 @@ class PacketHandler:
         if self.sock is None:
             return None
         try:
-            frame, address = self.sock.recvfrom(65536)
+            frame, address = self.sock.recvfrom(65535 + 14)
         except BlockingIOError:
             return None
         except OSError as error:
@@ -55,6 +56,15 @@ class PacketHandler:
         if address[2] == PACKET_OUTGOING:
             return None
         return frame, address
+
+    def mtu(self) -> int:
+        import fcntl
+
+        if self.sock is None:
+            raise OSError('Сокет порта закрыт')
+        request = struct.pack('16s24x', self.interface.encode())
+        result = fcntl.ioctl(self.sock.fileno(), SIOCGIFMTU, request)
+        return struct.unpack_from('=i', result, 16)[0]
 
     def send_packet(self, frame: bytes) -> bool:
         if self.sock is None:

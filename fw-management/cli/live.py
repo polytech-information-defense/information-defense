@@ -12,6 +12,7 @@ from uuid import uuid4
 
 
 PORTS = tuple(f"port{number}" for number in range(1, 7))
+POLICY_PORTS = (*PORTS, "local")
 RULE_TYPES = ("filter", "dnat", "snat")
 ENDPOINT_FIELDS = ("src_ip", "dst_ip", "src_port", "dst_port")
 TIMEOUT_FIELDS = ("tcp_established", "tcp_other", "tcp_syn", "udp", "icmp")
@@ -154,11 +155,24 @@ def valid_result(command: str, params: dict, result: dict, *, local_integrity: b
         return isinstance(result.get("emergency"), bool)
     if command == "get_rule":
         rule = result.get("rule")
-        return isinstance(rule, dict) and rule.get("id") == params["id"]
+        return (isinstance(rule, dict) and type(rule.get("id")) is int and rule["id"] == params["id"]
+                and rule.get("type") == params["type"] and isinstance(rule.get("criteria"), dict)
+                and isinstance(rule.get("active"), bool))
+    if command == "list_rules":
+        rules = result.get("rules")
+        kind = params.get("type")
+        return isinstance(rules, list) and all(
+            isinstance(rule, dict) and type(rule.get("id")) is int and rule["id"] > 0
+            and rule.get("type") in RULE_TYPES and (kind is None or rule["type"] == kind) for rule in rules
+        )
     if command in ("add_rule", "update_rule", "delete_rule", "set_enabled", "move_rule"):
         rule_id = result.get("id")
         kind = params["rule"]["type"] if command == "add_rule" else params["type"]
-        return result.get("type") == kind and type(rule_id) is int and rule_id > 0
+        return (
+            result.get("type") == kind and type(rule_id) is int and rule_id > 0
+            and version == params["expected_version"] + 1
+            and (command in ("add_rule", "move_rule") or rule_id == params["id"])
+        )
     return all(isinstance(result.get(key), list) for key in ("filter", "dnat", "snat"))
 
 
@@ -189,17 +203,18 @@ def add_integrity_commands(groups):
     integrity_commands = integrity.add_subparsers(dest="operation", required=True)
     integrity_commands.add_parser("status", help="Показать состояние контроля целостности")
     integrity_commands.add_parser("check", help="Выполнить проверку")
-    integrity_commands.add_parser("violations", help="Показать нарушения")
+    integrity_commands.add_parser("violations", aliases=["list"], help="Показать нарушения")
     restore = integrity_commands.add_parser("restore", help="Восстановить контролируемые файлы")
     targets = restore.add_mutually_exclusive_group(required=True)
     targets.add_argument("--all", action="store_true", help="Восстановить файлы из перечня нарушений")
     targets.add_argument("--path", metavar="PATH", help="Абсолютный путь контролируемого файла")
+    targets.add_argument("--file", dest="path", metavar="PATH", help="То же, что --path")
     integrity_commands.add_parser("params", help="Показать период проверки")
     interval = integrity_commands.add_parser("set-period", help="Установить период проверки в минутах")
     interval.add_argument("minutes", type=int)
 
 
-def add_shared_commands(groups):
+def add_shared_commands(groups, *, allow_packet_clear=False):
     policy = groups.add_parser("policy", help="Политика фильтрации")
     policy_commands = policy.add_subparsers(dest="operation", required=True)
     policy_commands.add_parser("show", help="Показать текущую политику")
@@ -207,14 +222,14 @@ def add_shared_commands(groups):
     add = policy_commands.add_parser("add", help="Добавить правило фильтрации, DNAT или SNAT")
     add.add_argument("--type", choices=RULE_TYPES, default="filter")
     add.add_argument("--expected-version", required=True, type=int)
-    add.add_argument("--in-port", choices=PORTS)
+    add.add_argument("--in-port", choices=POLICY_PORTS)
     add.add_argument("--proto", choices=("udp", "tcp"))
     add.add_argument("--src-ip", type=ipv4_criterion)
     add.add_argument("--dst-ip", type=ipv4_criterion)
     add.add_argument("--src-port", type=int)
     add.add_argument("--dst-port", type=int)
     add.add_argument("--action", required=True, choices=("forward", "drop", "translate"))
-    add.add_argument("--out-port", choices=PORTS)
+    add.add_argument("--out-port", choices=POLICY_PORTS)
     add.add_argument("--to-ip", type=ipv4_address)
     add.add_argument("--to-port", type=int)
     add.add_argument("--stateful", action="store_true", help="Учитывать состояние соединения при forward")
@@ -241,15 +256,20 @@ def add_shared_commands(groups):
     toggle = configure.add_mutually_exclusive_group()
     toggle.add_argument("--enabled", dest="enabled", action="store_true")
     toggle.add_argument("--disabled", dest="enabled", action="store_false")
+    toggle.add_argument("--enable", choices=("yes", "no"))
     configure.set_defaults(enabled=None)
     for field in TIMEOUT_FIELDS:
+        short_option = "--tcp-est" if field == "tcp_established" else f"--{field.replace('_', '-')}"
         configure.add_argument(
-            f"--{field.replace('_', '-')}-timeout", dest=field, type=int, metavar="SECONDS"
+            f"--{field.replace('_', '-')}-timeout", short_option, dest=field, type=int, metavar="SECONDS"
         )
     configure.add_argument("--max-entries", type=int, metavar="N")
-    state_commands.add_parser("list", help="Показать записи таблицы состояний")
-    delete = state_commands.add_parser("delete", help="Удалить одну запись")
-    delete.add_argument("entry_id", metavar="ENTRY_ID")
+    state_commands.add_parser("list", aliases=["table"], help="Показать записи таблицы состояний")
+    delete = state_commands.add_parser("delete", help="Удалить одну запись или очистить таблицу")
+    target = delete.add_mutually_exclusive_group(required=True)
+    target.add_argument("entry_id", metavar="ENTRY_ID", nargs="?")
+    target.add_argument("--id", dest="selected_id", metavar="ENTRY_ID")
+    target.add_argument("--all", action="store_true", help="Очистить таблицу состояний")
     state_commands.add_parser("clear", help="Очистить таблицу состояний")
 
     log = groups.add_parser("log", help="Журналы")
@@ -258,9 +278,9 @@ def add_shared_commands(groups):
     events.add_argument("--code", type=int)
     packets = log_commands.add_parser("packets", help="Показать обработанные пакеты")
     packets.add_argument("--action", choices=("pass", "drop"))
-    packets.add_argument("--rule-id", type=int)
-    packets.add_argument("--in-port", choices=PORTS)
-    packets.add_argument("--out-port", choices=PORTS)
+    packets.add_argument("--rule-id", "--rule", type=int)
+    packets.add_argument("--in-port", "--in", choices=POLICY_PORTS)
+    packets.add_argument("--out-port", "--out", choices=POLICY_PORTS)
     packets.add_argument("--src-ip", type=ipv4_address)
     packets.add_argument("--dst-ip", type=ipv4_address)
     packets.add_argument("--src-port", type=int)
@@ -269,10 +289,14 @@ def add_shared_commands(groups):
     for subparser in (events, packets):
         subparser.add_argument("--limit", type=int)
         subparser.add_argument("--before-id", type=int)
-        subparser.add_argument("--from", dest="from_time", metavar="ISO8601")
-        subparser.add_argument("--to", dest="to_time", metavar="ISO8601")
+        subparser.add_argument("--from", "--start", dest="from_time", metavar="ISO8601")
+        subparser.add_argument("--to", "--end", dest="to_time", metavar="ISO8601")
     packets.add_argument("--src-mac")
     packets.add_argument("--dst-mac")
+    if allow_packet_clear:
+        packet_commands = packets.add_subparsers(dest="packet_operation")
+        clear = packet_commands.add_parser("clear", help="Очистить журнал пакетов", allow_abbrev=False)
+        clear.add_argument("--confirm", action="store_true", help="Явно подтвердить очистку")
 
 def rule_payload(args):
     criteria = {
@@ -349,6 +373,7 @@ def state_call(args, send):
         "config": "get_conntrack_config",
         "set": "set_conntrack_config",
         "list": "get_conntrack",
+        "table": "get_conntrack",
         "delete": "delete_conntrack",
         "clear": "clear_conntrack",
     }[args.operation]
@@ -363,20 +388,25 @@ def state_call(args, send):
             if args.max_entries < 1:
                 raise ClientError("invalid_arguments", "--max-entries должен быть положительным")
             params["max_entries"] = args.max_entries
-        if args.enabled is not None:
+        if args.enable is not None:
+            params["enabled"] = args.enable == "yes"
+        elif args.enabled is not None:
             params["enabled"] = args.enabled
         if timeouts:
             params["timeouts"] = timeouts
         if not params:
             raise ClientError("invalid_arguments", "Укажите хотя бы один изменяемый параметр")
     elif args.operation == "delete":
-        if not args.entry_id.strip():
-            raise ClientError("invalid_arguments", "Укажите идентификатор записи из state list")
-        params["entry_id"] = args.entry_id
+        if args.all:
+            return send("clear_conntrack", {})
+        entry_id = args.entry_id if args.selected_id is None else args.selected_id
+        if not entry_id.strip():
+            raise ClientError("invalid_arguments", "Укажите идентификатор записи из state table")
+        params["entry_id"] = entry_id
     return send(command, params)
 
 
-def log_call(args, send):
+def log_parameters(args):
     filter_fields = ("code",) if args.operation == "events" else (
         "action", "in_port", "out_port", "rule_id", "address_view", "src_mac", "dst_mac", *ENDPOINT_FIELDS
     )
@@ -395,7 +425,11 @@ def log_call(args, send):
             if value < 1:
                 raise ClientError("invalid_arguments", f"--{name.replace('_', '-')} должен быть положительным")
             params[name] = value
-    return send(f"list_{args.operation}", params)
+    return params
+
+
+def log_call(args, send):
+    return send(f"list_{args.operation}", log_parameters(args))
 
 
 def integrity_arguments(args):
@@ -403,6 +437,7 @@ def integrity_arguments(args):
         "status": "get_status",
         "check": "integrity_check",
         "violations": "list_violations",
+        "list": "list_violations",
         "restore": "restore",
         "params": "get_params",
         "set-period": "set_params",
@@ -414,7 +449,7 @@ def integrity_arguments(args):
         elif posixpath.isabs(args.path):
             params = {"path": args.path}
         else:
-            raise ClientError("invalid_arguments", "--path должен быть абсолютным путём Linux")
+            raise ClientError("invalid_arguments", "--path или --file должен быть абсолютным путём Linux")
     elif command == "set_params":
         if not 1 <= args.minutes <= 1440:
             raise ClientError("invalid_arguments", "Период проверки должен быть от 1 до 1440 минут")

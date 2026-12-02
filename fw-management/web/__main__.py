@@ -29,6 +29,14 @@ NETWORK_OPERATIONS = {
     "/network/routes/add": "add_route",
     "/network/routes/delete": "delete_route",
 }
+SYSTEM_OPERATIONS = {
+    "/system/time": "set_system_time",
+    "/system/params": "set_system_params",
+    "/system/shutdown": "shutdown_system",
+    "/system/reboot": "reboot_system",
+    "/system/restart": "restart_subsystem",
+}
+SYSTEM_PARAMS = {"session_timeout_min", "log_size_mb", "integrity_period_min"}
 READ_COMMANDS = {
     "/policy": ("get_policy", {}),
     "/events": ("list_events", {"filters": {}, "limit": 20}),
@@ -42,6 +50,9 @@ READ_COMMANDS = {
     "/network/routes": ("list_routes", {}),
     "/integrity": ("get_integrity_status", {}),
     "/integrity/violations": ("list_violations", {}),
+    "/system/time": ("get_system_time", {}),
+    "/system/info": ("get_system_info", {}),
+    "/system/params": ("get_system_params", {}),
     **{path: ("show_config", {"source": source}) for path, source in CONFIG_VIEWS.items()},
 }
 OPERATIONS = {
@@ -55,6 +66,7 @@ OPERATIONS = {
     "/config/save": "save_config", "/config/apply": "apply_config",
     "/integrity/check": "integrity_check", "/integrity/period": "set_integrity_params",
     **NETWORK_OPERATIONS,
+    **SYSTEM_OPERATIONS,
 }
 EVENT_FILTERS = {"code", "from", "to"}
 PACKET_FILTERS = {"action", "in_port", "out_port", "rule_id", "src_mac", "dst_mac", "src_ip",
@@ -90,6 +102,40 @@ def public_config(result, source, *, version_required=False):
     if version is not None:
         public["policy_version"] = version
     return public
+
+
+def public_system(path, result):
+    """Return only system information exposed by the UI and its JSON API."""
+    try:
+        if path == "/system/time":
+            data = {key: result[key] for key in ("time", "timezone")}
+            if not all(isinstance(value, str) for value in data.values()):
+                raise TypeError
+            return data
+        if path == "/system/params":
+            timeout = result["session_timeout_s"]
+            optional = {key: result.get(key) for key in ("log_size_mb", "integrity_period_min")}
+            if type(timeout) is not int or any(value is not None and type(value) is not int for value in optional.values()):
+                raise TypeError
+            return {"session_timeout_s": timeout, **optional}
+        ports = ("port", "ifname", "mac", "admin_up", "link_up", "speed_mbps", "ipv4", "rx_packets", "tx_packets")
+        return {"cpu": {key: result["cpu"][key] for key in ("model", "usage_percent")},
+                "memory": {key: result["memory"][key] for key in ("total_bytes", "used_bytes")},
+                "interfaces": [{key: row[key] for key in ports if key in row} for row in result["interfaces"]],
+                "subsystems": {key: result["subsystems"][key] for key in pages.SYSTEM_UNITS},
+                "lost_packet_records": result.get("lost_packet_records")}
+    except (KeyError, TypeError):
+        raise failed_response() from None
+
+
+def public_system_change(path, params, result):
+    if path in ("/system/time", "/system/params"):
+        return public_system(path, result)
+    key = "subsystem" if path == "/system/restart" else "action"
+    expected = params["subsystem"] if key == "subsystem" else path.rsplit("/", 1)[-1]
+    if result.get("accepted") is not True or result.get(key) != expected:
+        raise failed_response()
+    return {"accepted": True, key: expected}
 
 
 class WebServer(ThreadingHTTPServer):
@@ -241,6 +287,9 @@ class RequestHandler(BaseHTTPRequestHandler):
                 page = self.network_page(identity)
             elif path == "/integrity":
                 page = pages.integrity(identity, self.read_data(path))
+            elif path == "/system":
+                page = pages.system(identity, self.read_data("/system/info"), self.read_data("/system/time"),
+                                    self.read_data("/system/params"))
             else:
                 limits = self.read_data("/journal-limits") if path == "/packets" else None
                 page = pages.journal(path, identity, self.read_data(path, target.query), limits)
@@ -258,6 +307,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         result = self.authenticated_call(command, params)
         if command == "show_config":
             return public_config(result, params["source"])
+        if path.startswith("/system/"):
+            return public_system(path, result)
         return result
 
     def config_page(self, path, identity):
@@ -328,6 +379,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 params, redirect = form_operation(path, params)
             if path in ("/config/save", "/config/apply"):
                 check_config_params(path, params)
+            if path in SYSTEM_OPERATIONS:
+                check_system_params(path, params)
             result = self.authenticated_call(command, params)
             if command == "change_password":
                 self.clear_session(self.browser_key())
@@ -335,6 +388,8 @@ class RequestHandler(BaseHTTPRequestHandler):
                 result = public_config(result, "saved")
             elif command == "apply_config":
                 result = public_config(result, params["source"], version_required=True)
+            elif path in SYSTEM_OPERATIONS:
+                result = public_system_change(path, params, result)
             self.success(result, redirect=redirect)
         elif path == "/logout":
             if self.body(allow_empty=True):
@@ -414,6 +469,21 @@ def check_config_params(path, params):
         raise bad_request("Выберите снимок и укажите неотрицательную версию политики")
 
 
+def check_system_params(path, params):
+    if path == "/system/time":
+        if params.keys() != {"time"} or not isinstance(params["time"], str):
+            raise bad_request("Укажите дату и время устройства")
+    elif path == "/system/params":
+        if not params or params.keys() - SYSTEM_PARAMS or any(type(value) is not int for value in params.values()):
+            raise bad_request("Укажите хотя бы один системный параметр целым числом")
+    elif path == "/system/restart":
+        if (params.keys() != {"subsystem"} or not isinstance(params["subsystem"], str)
+                or params["subsystem"] not in pages.SYSTEM_UNITS):
+            raise bad_request("Выберите одну из подсистем")
+    elif params.keys() - {"confirm"} or ("confirm" in params and type(params["confirm"]) is not bool):
+        raise bad_request("Подтверждение должно быть логическим значением")
+
+
 def interface_query(query):
     try:
         params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1,
@@ -453,6 +523,14 @@ def log_query(query, allowed):
 
 
 def form_operation(path, fields):
+    if path in SYSTEM_OPERATIONS:
+        if path == "/system/params":
+            fields = {key: form_number(value) for key, value in fields.items() if value.strip()}
+        elif path in ("/system/shutdown", "/system/reboot"):
+            if fields.keys() - {"confirm"}:
+                raise bad_request("Ожидается только подтверждение операции")
+            fields = {"confirm": fields.get("confirm") == "yes"}
+        return fields, "/system"
     if path == "/integrity/check":
         return fields, "/integrity"
     if path == "/integrity/period":

@@ -83,12 +83,14 @@ def verify_network(temp, browser, cli_socket, cli_user, admin_password, operator
         require(cli.send(admin_password)["role"] == "ro", "A concurrent CLI session must be read-only")
         require({row["port"] for row in cli.send("interface list")["interfaces"]} == set(devices),
                 "CLI enumerated an interface outside the configured port list")
+        require(cli.send("interface show --name port1") == cli.send("interface list port1"),
+                "CLI interface views differ")
         require({row["port"] for row in browser.api("GET", "/api/network/interfaces")["interfaces"]} == set(devices),
                 "HTTPS enumerated an interface outside the configured port list")
         require(FOREIGN_ADDRESS in live_interface("port1")["ipv4"], "The live view omitted the foreign address")
-        cli.send("interface set port1 down", error="forbidden")
-        cli.send(f"interface address port1 {ADDRESSES['port1']}", error="forbidden")
-        cli.send(f"route delete {FOREIGN_ROUTE} --port port1", error="forbidden")
+        cli.send("interface set --name port1 --state down", error="forbidden")
+        cli.send(f"interface ip --name port1 --set {ADDRESSES['port1']}", error="forbidden")
+        cli.send(f"system route --del {FOREIGN_ROUTE} --port port1", error="forbidden")
         require(link_is_up(namespace, first), "The rejected write changed the link")
         browser.api("POST", "/api/network/interfaces/state", {"port": "port1", "state": "down"},
                     status=409, error="conflict")
@@ -107,7 +109,8 @@ def verify_network(temp, browser, cli_socket, cli_user, admin_password, operator
                     f"The web address did not reach Linux on {port}")
         browser.api("POST", "/api/network/routes/add", ROUTE_A)
         check_managed([ROUTE_A])
-        rows = cli.send("route list")["routes"]
+        rows = cli.send("system route")["routes"]
+        require(rows == cli.send("route list")["routes"], "CLI route views differ")
         wanted = route_keys([ROUTE_A, {"destination": FOREIGN_ROUTE, "port": "port1"}])
         require(wanted <= route_keys(rows) and rows == browser.api("GET", "/api/network/routes")["routes"],
                 "CLI and HTTPS did not read the same route entries")
@@ -128,12 +131,12 @@ def verify_network(temp, browser, cli_socket, cli_user, admin_password, operator
                     status=403, error="forbidden")
         require('/network/interfaces/address' not in browser.request("GET", "/network")["body"],
                 "The read-only network page exposed the address form")
-        cli.send("interface address port1 none")
+        cli.send("interface ip --name port1 --del")
         require(ADDRESSES["port1"] not in live_interface("port1")["ipv4"], "CLI failed to remove the managed address")
         check_foreign()
-        cli.send(f"interface address port1 {ADDRESSES['port1']}")
+        cli.send(f"interface ip --name port1 --set {ADDRESSES['port1']}")
         for route in (ROUTE_A, ROUTE_B):
-            cli.send(f"route add {route['destination']} --port {route['port']} --gateway {route['gateway']}")
+            cli.send(f"system route --add {route['destination']} --port {route['port']} --gw {route['gateway']}")
         check_managed([ROUTE_A, ROUTE_B])
         cli.send("config save")
         cli.send("logout")

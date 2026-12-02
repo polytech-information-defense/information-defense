@@ -10,7 +10,7 @@ from uuid import uuid4
 
 MAX_REPLY = 4 * 1024 * 1024
 IDLE_LIMIT = 86400  # Верхняя граница настройки срока сеанса в службе управления.
-CONFIG_APPLY_TIMEOUT_SECONDS = 30
+LONG_COMMAND_TIMEOUT_SECONDS = 30
 
 
 class WebError(Exception):
@@ -69,7 +69,10 @@ class Broker:
         encoded = (json.dumps(request) + "\n").encode("utf-8")
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-                connection.settimeout(CONFIG_APPLY_TIMEOUT_SECONDS if command in ("apply_config", "integrity_check") else 8)
+                timeout = LONG_COMMAND_TIMEOUT_SECONDS if command in (
+                    "apply_config", "integrity_check", "set_system_params",
+                ) else 8
+                connection.settimeout(timeout)
                 connection.connect(self.path)
                 connection.sendall(encoded)
                 with connection.makefile("rb") as stream:
