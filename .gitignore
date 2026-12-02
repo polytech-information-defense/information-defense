@@ -9,3 +9,8 @@
 *.out
 *.fls
 *.fdb_latexmk
+__pycache__/
+.pytest_cache/
+
+# Черновики архитектуры и их PDF хранятся в исходной ветке контроля целостности.
+/fw-integrity/docs/
