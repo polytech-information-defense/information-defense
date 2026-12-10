@@ -56,12 +56,15 @@ def verify_configuration(temp, browser, cli_socket, cli_user, admin_password, op
         previous = current()
         require(reader.send("config show") == previous, "Active snapshot differs between clients")
         reader.send("config save", error="forbidden")
+        reader.send("config apply", error="forbidden")
+        reader.send("config default", error="forbidden")
         reader.send(f"config apply default --expected-version {previous['policy_version']} --confirm",
                     error="forbidden")
         save_form = browser.request("POST", "/config/save", {}, form=True)
         require(save_form["status"] == 303, "The configuration save form did not accept the snapshot")
         saved = browser.api("GET", "/api/config/saved")
-        require(reader.send("config show saved") == saved and saved["config"] == previous["config"],
+        require(reader.send("config show --saved") == reader.send("config show saved") == saved
+                and saved["config"] == previous["config"],
                 "The saved snapshot differs from the active snapshot")
         accounts = reader.send("account list")["users"]
         reader.send("logout")
@@ -111,8 +114,14 @@ def verify_configuration(temp, browser, cli_socket, cli_user, admin_password, op
     require(browser.api("GET", "/api/accounts")["users"] == accounts, "Applying configuration changed accounts")
     restored_packet = observe_datagram(temp, *controls["test_network"], "restored-policy", True)
 
-    apply("default", restored["policy_version"])
     browser.api("POST", "/api/logout", {})
+    with terminal(cli_socket, cli_user, temp / "cli-config-default.log") as writer:
+        require(writer.send(admin_password)["role"] == "rw", "CLI could not acquire the writer role")
+        writer.send("config default", error="confirmation_required")
+        require(writer.send("config show")["config"] == restored["config"], "Unconfirmed reset was applied")
+        require(writer.send("config default --confirm")["config"] == default_config,
+                "CLI did not apply the default configuration")
+        writer.send("logout")
     controls["restart_broker"]()
 
     with terminal(cli_socket, cli_user, temp / "cli-config-after-restart.log") as writer:

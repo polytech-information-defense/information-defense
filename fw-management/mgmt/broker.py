@@ -17,12 +17,14 @@ from time import monotonic
 from uuid import uuid4
 
 from .accounts import ProtectedAccount, password_bytes, valid_login
-from .configuration import Configuration, defaults, integer
+from .configuration import Configuration, complete_transaction, defaults, integer, set_parameters
 from .errors import Rejected
+from .system import SUBSYSTEMS, System
 
 LOG = logging.getLogger('fw-mgmt')
 MAX_REPLY = 4 * 1024 * 1024
 MAX_SESSIONS = 256
+BYTES_PER_MB = 1_000_000
 POLICY_READ = {'get_policy', 'get_status', 'list_rules', 'get_conntrack', 'get_conntrack_config'}
 POLICY_WRITE = {
     'add_rule', 'update_rule', 'set_enabled', 'move_rule', 'delete_rule',
@@ -42,12 +44,15 @@ NETWORK_EVENTS = {
     'add_route': (402, 'Добавлен системный маршрут', ('port', 'destination', 'gateway')),
     'delete_route': (403, 'Удалён системный маршрут', ('port', 'destination', 'gateway')),
 }
-EMERGENCY = {'get_integrity_status', 'integrity_check', 'list_violations', 'restore', 'list_events', 'whoami'}
-WRITE = POLICY_WRITE | NETWORK_EVENTS.keys() | {
+SYSTEM_READ = {'get_system_time', 'get_system_info', 'get_system_params'}
+SYSTEM_POWER = {'shutdown_system': ('shutdown', 201), 'reboot_system': ('reboot', 202)}
+SYSTEM_WRITE = SYSTEM_POWER.keys() | {'set_system_time', 'restart_subsystem', 'set_system_params'}
+EMERGENCY = {'get_integrity_status', 'integrity_check', 'list_violations', 'restore', 'list_events', 'whoami'} | SYSTEM_POWER.keys()
+WRITE = POLICY_WRITE | NETWORK_EVENTS.keys() | SYSTEM_WRITE | {
     'add_user', 'edit_user', 'delete_user', 'kill_session', 'clear_packets', 'set_log_params', 'restore',
     'save_config', 'apply_config', 'set_integrity_params',
 }
-COMMANDS = WRITE | POLICY_READ | LOG_COMMANDS.keys() | INTEGRITY.keys() | NETWORK_READ | {
+COMMANDS = WRITE | POLICY_READ | LOG_COMMANDS.keys() | INTEGRITY.keys() | NETWORK_READ | SYSTEM_READ | {
     'get_rule', 'whoami', 'list_users', 'change_password', 'list_sessions', 'logout', 'show_config',
 }
 
@@ -120,12 +125,13 @@ async def backend(path, command, params, ctx, timeout=5.0):
 
 class Broker:
     def __init__(self, accounts, filter_socket, log_socket, integrity_socket, idle_seconds, config_file=None,
-                 network=None, *, finish_filter_startup=False):
+                 network=None, *, finish_filter_startup=False, system=None):
         self.accounts = accounts
         self.filter_socket = filter_socket
         self.log_socket = log_socket
         self.integrity_socket = integrity_socket
         self.network = network
+        self.system = System() if system is None else system
         self.idle_seconds = idle_seconds
         self.finish_filter_startup = finish_filter_startup
         self.startup_snapshot_pending = False
@@ -267,7 +273,14 @@ class Broker:
 
     async def dispatch(self, command, params, session):
         ctx = session.context()
-        if {'ctx', 'user', 'iface', 'ip', 'subsystem'} & params.keys() or (
+        if command in ('add_user', 'edit_user', 'change_password') and (
+            params.keys() == {'preflight'} and params['preflight'] is True
+        ):
+            # The session and role have been checked. The password has not been read yet.
+            return {'allowed': True}
+        if {'ctx', 'user', 'iface', 'ip'} & params.keys() or (
+            'subsystem' in params and command != 'restart_subsystem'
+        ) or (
             'role' in params and command not in ('add_user', 'edit_user')
         ):
             raise Rejected('invalid_params', 'Контекст запроса определяет служба управления')
@@ -286,6 +299,8 @@ class Broker:
             return await backend(self.integrity_socket, INTEGRITY[command], params, ctx, timeout=timeout)
         if command in NETWORK_READ or command in NETWORK_EVENTS:
             return await self.network_command(command, params, session)
+        if command in SYSTEM_READ or command in SYSTEM_WRITE:
+            return await self.system_command(command, params, session)
         if command in ('show_config', 'save_config', 'apply_config'):
             return await self.config_command(command, params, session)
         if command == 'get_rule':
@@ -344,7 +359,16 @@ class Broker:
         if self.network is None:
             raise Rejected('subsystem_unavailable', 'Управляемые интерфейсы не заданы при запуске службы')
         if command in NETWORK_READ:
-            return await self.network.dispatch(command, params)
+            result = await self.network.dispatch(command, params)
+            if command == 'list_interfaces':
+                status = await optional_result(backend(self.filter_socket, 'get_status', {}, session.context()))
+                errors = status.get('parse_errors', {}) if status is not None else {}
+                if isinstance(errors, dict):
+                    for row in result['interfaces']:
+                        count = errors.get(row['port'])
+                        if integer(count, low=0):
+                            row['parse_errors'] = count
+            return result
         code, description, fields = NETWORK_EVENTS[command]
         try:
             result = await self.network.dispatch(command, params)
@@ -356,8 +380,123 @@ class Broker:
                          details={name: result[name] for name in fields})
         return result
 
-    def use_idle_setting(self, config):
-        timeout = config['sessions']['idle_seconds']
+    async def system_command(self, command, params, session):
+        if command in SYSTEM_READ:
+            require_fields(params, set())
+        if command == 'get_system_time':
+            return await self.system.get_time()
+        if command == 'get_system_info':
+            return await self.system_info(session.context())
+        if command == 'get_system_params':
+            logging, integrity = await self.system_parameters(session.context())
+            return self.system_parameter_view(logging, integrity)
+        if command == 'set_system_params':
+            return await complete_transaction(self.change_system_parameters(params, session))
+        if command == 'set_system_time':
+            require_fields(params, {'time'})
+            try:
+                result = await self.system.set_time(params['time'])
+            except Rejected as error:
+                await self.audit(404, 'Изменение даты и времени отклонено', False, session=session,
+                                 details={'error': error.code})
+                raise
+            await self.audit(404, 'Изменены дата и время', True, session=session, details=result)
+            return result
+        if command in SYSTEM_POWER:
+            require_confirmation(params, set())
+            action, code = SYSTEM_POWER[command]
+            operation, target = self.system.power, action
+            details = {'action': action}
+            description = 'Запрошено выключение изделия' if action == 'shutdown' else 'Запрошена перезагрузка изделия'
+        else:
+            require_fields(params, {'subsystem'})
+            target = params['subsystem']
+            if target not in SUBSYSTEMS:
+                raise Rejected('invalid_params', 'Укажите подсистему filter, log, management или integrity')
+            operation, code = self.system.restart, 212
+            details = {'subsystem': target}
+            description = 'Запрошен перезапуск подсистемы'
+        if not self.system.enabled:
+            raise Rejected('subsystem_unavailable', 'Управление питанием и службами устройства не настроено')
+        # A lifecycle request can stop the broker or the journal as soon as it is queued.
+        await self.audit(code, description, True, session=session, details=details)
+        try:
+            return await operation(target)
+        except Rejected as error:
+            await self.audit(code, 'Системная операция отклонена', False, session=session,
+                             details={**details, 'error': error.code})
+            raise
+
+    async def system_info(self, ctx):
+        resources, filter_status, logging, integrity, interfaces = await asyncio.gather(
+            self.system.info(),
+            optional_result(backend(self.filter_socket, 'get_status', {}, ctx)),
+            optional_result(backend(self.log_socket, 'get_params', {}, ctx)),
+            optional_result(backend(self.integrity_socket, 'get_status', {}, ctx)),
+            optional_result(self.network.dispatch('list_interfaces', {})) if self.network is not None
+            else optional_result(self.system.interfaces()),
+        )
+        lost = filter_status.get('lost_packet_records') if filter_status is not None else None
+        if not integer(lost, low=0):
+            lost = None
+        if interfaces is not None and self.network is not None:
+            interfaces = interfaces['interfaces']
+        return {
+            **resources, 'interfaces': [] if interfaces is None else interfaces,
+            'subsystems': {'management': 'active', **{
+                name: 'active' if result is not None else 'unavailable'
+                for name, result in (('filter', filter_status), ('log', logging), ('integrity', integrity))
+            }},
+            'lost_packet_records': lost,
+        }
+
+    async def system_parameters(self, ctx):
+        return await asyncio.gather(
+            optional_result(backend(self.log_socket, 'get_params', {}, ctx)),
+            optional_result(backend(self.integrity_socket, 'get_params', {}, ctx)),
+        )
+
+    def system_parameter_view(self, logging, integrity):
+        byte_limit = logging.get('max_bytes') if logging is not None else None
+        period = integrity.get('period_min') if integrity is not None else None
+        return {'session_timeout_s': self.idle_seconds,
+                'log_size_mb': byte_limit // BYTES_PER_MB if integer(byte_limit) else None,
+                'integrity_period_min': period if integer(period, high=1440) else None}
+
+    async def change_system_parameters(self, params, session):
+        limits = {'log_size_mb': (2**63 - 1) // BYTES_PER_MB, 'integrity_period_min': 1440, 'session_timeout_min': 1440}
+        if not params or any(name not in limits or not integer(value, high=limits[name]) for name, value in params.items()):
+            raise Rejected('invalid_params', 'Укажите допустимый целочисленный лимит журнала, период или тайм-аут')
+        ctx = session.context()
+        old_logging, old_integrity = await self.system_parameters(ctx)
+        logging, integrity = old_logging, old_integrity
+        if 'log_size_mb' in params:
+            if old_logging is None:
+                raise Rejected('subsystem_unavailable', 'Подсистема регистрации недоступна')
+            logging = {**old_logging, 'max_bytes': params['log_size_mb'] * BYTES_PER_MB}
+        if 'integrity_period_min' in params:
+            if old_integrity is None:
+                raise Rejected('subsystem_unavailable', 'Контроль целостности недоступен')
+            integrity = {'period_min': params['integrity_period_min']}
+        if integrity != old_integrity:
+            await set_parameters(backend, self.integrity_socket, old_integrity, integrity, ctx)
+        try:
+            if logging != old_logging:
+                # Apply the limit that can delete records after the reversible update.
+                await set_parameters(backend, self.log_socket, old_logging, logging, ctx)
+        except Rejected as error:
+            if integrity != old_integrity and error.code != 'apply_incomplete':
+                try:
+                    await set_parameters(backend, self.integrity_socket, integrity, old_integrity, ctx)
+                except Rejected:
+                    raise Rejected('apply_incomplete', 'Не удалось восстановить прежние параметры целостности') from None
+            raise
+        if 'session_timeout_min' in params:
+            self.set_idle_seconds(params['session_timeout_min'] * 60)
+        await self.audit(416, 'Изменены системные параметры', True, session=session, details=params)
+        return self.system_parameter_view(logging, integrity)
+
+    def set_idle_seconds(self, timeout):
         for session in self.sessions.values():
             session.expires += timeout - self.idle_seconds
         self.idle_seconds = timeout
@@ -380,7 +519,7 @@ class Broker:
         ctx = {'subsystem': 'management', 'role': 'rw', 'user': 'system', 'iface': 'local_cli'}
         current = await self.configuration.current(self.idle_seconds, ctx)
         result = await self.configuration.apply(current, desired, ctx)
-        self.use_idle_setting(result['config'])
+        self.set_idle_seconds(result['config']['sessions']['idle_seconds'])
         self.startup_snapshot_pending = False
         await self.audit(code, description, True,
                          details={'policy_version': result['policy_version'], 'startup': True})
@@ -437,7 +576,7 @@ class Broker:
             await self.audit(code, 'Конфигурация не подтверждена', False, session=session,
                              details={'error': error.code})
             raise
-        self.use_idle_setting(result['config'])
+        self.set_idle_seconds(result['config']['sessions']['idle_seconds'])
         description = 'Применена сохранённая конфигурация' if source == 'saved' else 'Применена конфигурация по умолчанию'
         await self.audit(code, description, True, session=session, details={'policy_version': result['policy_version']})
         return {'source': source, **result}
@@ -536,6 +675,13 @@ class Broker:
             LOG.error('Внутренняя ошибка управления при обработке команды')
             return error_response(request_id, 'internal', 'Внутренняя ошибка управления')
         return {'id': request_id, 'status': 'ok', 'result': result}
+
+
+async def optional_result(operation):
+    try:
+        return await operation
+    except Rejected:
+        return None
 
 
 def require_fields(params, expected):

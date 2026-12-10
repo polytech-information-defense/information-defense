@@ -55,8 +55,11 @@ def validate(config, integrity, network=None):
             or not all(integer(number, high=86400) for number in states['timeouts'].values()):
         raise Rejected('invalid_config', 'Недопустимые параметры контроля состояний')
     logging = config['logging']
-    if not members(logging, {'event_limit', 'packet_limit'}) or not integer(logging['event_limit'], 2, 1_000_000) \
-            or not integer(logging['packet_limit'], 1, 1_000_000):
+    log_limits = {'event_limit', 'packet_limit'}
+    if (not isinstance(logging, dict) or not log_limits <= logging.keys() <= log_limits | {'max_bytes'}
+            or not integer(logging['event_limit'], 2, 1_000_000)
+            or not integer(logging['packet_limit'], 1, 1_000_000)
+            or 'max_bytes' in logging and not integer(logging['max_bytes'])):
         raise Rejected('invalid_config', 'Недопустимые лимиты журналов')
     period = config['integrity']
     if integrity and (not members(period, {'period_min'}) or not integer(period['period_min'], high=1440)) \
@@ -73,6 +76,32 @@ def validate(config, integrity, network=None):
         except Rejected as error:
             raise Rejected('invalid_config', str(error)) from None
     return config
+
+
+async def set_parameters(exchange, socket, before, after, ctx):
+    params = after if 'max_bytes' not in before or 'max_bytes' in after else {**after, 'max_bytes': None}
+    try:
+        result = await exchange(socket, 'set_params', params, ctx)
+    except Rejected as error:
+        if error.code not in ('subsystem_unavailable', 'internal', 'storage_error'):
+            raise
+        try:
+            result = await exchange(socket, 'get_params', {}, ctx)
+        except Rejected:
+            raise Rejected('apply_incomplete', 'Результат применения неизвестен. Перечитайте конфигурацию перед повтором') from None
+        if result == before:
+            raise error
+    if result != after:
+        raise Rejected('apply_incomplete', 'Служба не подтвердила новые параметры. Перечитайте конфигурацию')
+
+
+async def complete_transaction(operation):
+    transaction = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(transaction)
+    except asyncio.CancelledError:
+        # A request deadline must not leave mutations in different services halfway through.
+        return await transaction
 
 
 class SnapshotFile:
@@ -161,12 +190,7 @@ class Configuration:
 
     async def apply(self, previous, desired, ctx):
         desired = self.validate(desired)
-        transaction = asyncio.create_task(self.apply_changes(previous, desired, ctx))
-        try:
-            return await asyncio.shield(transaction)
-        except asyncio.CancelledError:
-            # A request deadline must not leave mutations in different services halfway through.
-            return await transaction
+        return await complete_transaction(self.apply_changes(previous, desired, ctx))
 
     async def apply_changes(self, previous, desired, ctx):
         original = previous['config']
@@ -190,14 +214,14 @@ class Configuration:
                 version = applied['version']
                 applied_filter = applied
             if changed_integrity:
-                await self.set_parameters(self.integrity_socket, original['integrity'], desired['integrity'], ctx)
+                await set_parameters(self.exchange, self.integrity_socket, original['integrity'], desired['integrity'], ctx)
                 applied_integrity = True
             if changed_network:
                 await self.network.apply(desired['network'])
                 applied_network = True
             if original['logging'] != desired['logging']:
                 # Lowering retention can delete history. Make it the last remote write.
-                await self.set_parameters(self.log_socket, original['logging'], desired['logging'], ctx)
+                await set_parameters(self.exchange, self.log_socket, original['logging'], desired['logging'], ctx)
         except Rejected as error:
             if error.code == 'apply_incomplete':
                 raise
@@ -220,18 +244,6 @@ class Configuration:
                 or filter_config(snapshot) != after:
             raise Rejected('apply_incomplete', 'Состояние политики изменилось. Перечитайте текущую конфигурацию')
         return snapshot
-
-    async def set_parameters(self, socket, before, after, ctx):
-        try:
-            result = await self.exchange(socket, 'set_params', after, ctx)
-        except Rejected as error:
-            if error.code not in ('subsystem_unavailable', 'internal', 'storage_error'):
-                raise
-            result = await self.reconcile(socket, 'get_params', ctx)
-            if result == before:
-                raise error
-        if result != after:
-            raise Rejected('apply_incomplete', 'Служба не подтвердила новые параметры. Перечитайте конфигурацию')
 
     async def reconcile(self, socket, command, ctx):
         try:

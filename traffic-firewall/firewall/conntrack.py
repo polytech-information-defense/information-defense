@@ -1,4 +1,4 @@
-"""Таблица UDP и TCP для стенда. Доступ защищает общий замок политики."""
+"""Таблица UDP, TCP и ICMP Echo. Доступ защищает общий замок политики."""
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -13,11 +13,16 @@ MAX_ENTRIES = 65536
 FIN, SYN, RST, ACK = 1, 2, 4, 16
 CONTROL_FLAGS = FIN | SYN | RST | ACK
 SEQUENCE_MASK = (1 << 32) - 1
+ECHO_REPLY, ECHO_REQUEST = 0, 8
 
 
 def endpoints(packet: ParsedPacket) -> dict:
     return {'src_ip': packet.src_ip, 'dst_ip': packet.dst_ip,
             'src_port': packet.src_port, 'dst_port': packet.dst_port}
+
+
+def logical_port(port: str) -> str:
+    return 'local' if port.startswith('local:') else port
 
 
 @dataclass(frozen=True)
@@ -26,11 +31,17 @@ class Direction:
     proto: str
     src_ip: str
     dst_ip: str
-    src_port: int
-    dst_port: int
+    src_port: int | None
+    dst_port: int | None
+    icmp_id: int | None = None
+    icmp_type: int | None = None
 
     def reverse(self, port):
-        return Direction(port, self.proto, self.dst_ip, self.src_ip, self.dst_port, self.src_port)
+        echo = self.icmp_type
+        if self.proto == 'icmp':
+            echo = ECHO_REPLY if echo == ECHO_REQUEST else ECHO_REQUEST
+        return Direction(port, self.proto, self.dst_ip, self.src_ip, self.dst_port, self.src_port,
+                         self.icmp_id, echo)
 
     def endpoints(self):
         return {'src_ip': self.src_ip, 'dst_ip': self.dst_ip,
@@ -38,6 +49,12 @@ class Direction:
 
 
 def direction(packet: ParsedPacket) -> Direction | None:
+    if packet.proto == 'icmp':
+        if (packet.icmp_code != 0 or packet.icmp_type not in (ECHO_REQUEST, ECHO_REPLY)
+                or type(packet.icmp_id) is not int or not 0 <= packet.icmp_id <= 65535):
+            return None
+        return Direction(packet.in_iface, packet.proto, packet.src_ip, packet.dst_ip,
+                         None, None, packet.icmp_id, packet.icmp_type)
     if packet.proto not in ('tcp', 'udp') or not packet.src_port or not packet.dst_port:
         return None
     return Direction(packet.in_iface, packet.proto, packet.src_ip, packet.dst_ip, packet.src_port, packet.dst_port)
@@ -138,16 +155,20 @@ class ConnectionTable:
             if entry.deadline <= now:
                 self.delete(entry.entry_id)
 
-    def find(self, packet: ParsedPacket) -> tuple[Entry, bool] | None:
-        inbound = direction(packet)
-        entry_id = self.index.get(inbound)
+    def active(self, key: Direction | None) -> Entry | None:
+        entry_id = self.index.get(key)
         if entry_id is None:
             return None
         entry = self.entries[entry_id]
         if entry.deadline <= self.clock():
             self.delete(entry_id)
             return None
-        return entry, entry.inbound == inbound
+        return entry
+
+    def find(self, packet: ParsedPacket) -> tuple[Entry, bool] | None:
+        key = direction(packet)
+        entry = self.active(key)
+        return None if entry is None else (entry, entry.inbound == key)
 
     def admit(self, packet: ParsedPacket, out_port: str, rule_id: int, log: bool, *,
               translated: ParsedPacket | None = None, dnat_rule_id: int = 0,
@@ -156,6 +177,10 @@ class ConnectionTable:
         final = direction(packet if translated is None else translated)
         if key is None or final is None or final.proto != key.proto or out_port == key.port:
             return None
+        if key.proto == 'icmp' and (
+            key.icmp_type != ECHO_REQUEST or final.icmp_type != ECHO_REQUEST or key.icmp_id != final.icmp_id
+        ):
+            return None
         if key.proto == 'tcp' and (packet.tcp_flags & CONTROL_FLAGS != SYN or packet.tcp_payload_bytes):
             return None
         if len(self.entries) >= self.settings['max_entries']:
@@ -163,12 +188,8 @@ class ConnectionTable:
             if len(self.entries) >= self.settings['max_entries']:
                 return None
         reverse = final.reverse(out_port)
-        for lookup in (key, reverse):
-            existing_id = self.index.get(lookup)
-            if existing_id is not None:
-                if self.entries[existing_id].deadline > self.clock():
-                    return None
-                self.delete(existing_id)
+        if self.active(key) is not None or self.active(reverse) is not None:
+            return None
         return Progress(Entry(uuid4().hex, key, reverse, rule_id, log,
                               datetime.now(timezone.utc).isoformat(), 0.0,
                               tcp_state='SYN_SENT' if key.proto == 'tcp' else None,
@@ -182,7 +203,7 @@ class ConnectionTable:
             return
         if progress.refresh:
             timeout = {
-                None: 'udp', 'SYN_SENT': 'tcp_syn', 'SYN_RECEIVED': 'tcp_other',
+                None: entry.inbound.proto, 'SYN_SENT': 'tcp_syn', 'SYN_RECEIVED': 'tcp_other',
                 'ESTABLISHED': 'tcp_established', 'FIN_WAIT': 'tcp_other',
             }[entry.tcp_state]
             entry = replace(entry, deadline=self.clock() + self.settings['timeouts'][timeout])
@@ -195,20 +216,26 @@ class ConnectionTable:
         now = self.clock()
         result = []
         for entry in self.entries.values():
-            result.append({
+            snapshot = {
                 'entry_id': entry.entry_id, 'proto': entry.inbound.proto,
                 'original': entry.inbound.endpoints(), 'translated': entry.output_endpoints(forward=True),
-                'in_port': entry.inbound.port, 'out_port': entry.outbound.port,
+                'in_port': logical_port(entry.inbound.port), 'out_port': logical_port(entry.outbound.port),
                 'tcp_state': entry.tcp_state, 'rule_id': entry.rule_id,
                 'dnat_rule_id': entry.dnat_rule_id, 'snat_rule_id': entry.snat_rule_id,
                 'created_at': entry.created_at, 'remaining_seconds': max(0, ceil(entry.deadline - now)),
-            })
+            }
+            if entry.inbound.proto == 'icmp':
+                snapshot['icmp_id'] = entry.inbound.icmp_id
+            result.append(snapshot)
         return result
 
 
 def progress_flow(entry: Entry, forward: bool, packet: ParsedPacket) -> Progress | None:
     if entry.inbound.proto == 'udp':
         return Progress(entry)
+    if entry.inbound.proto == 'icmp':
+        expected = entry.inbound if forward else entry.outbound
+        return Progress(entry) if direction(packet) == expected else None
 
     flags = packet.tcp_flags & CONTROL_FLAGS
     seq, ack = packet.tcp_seq, packet.tcp_ack

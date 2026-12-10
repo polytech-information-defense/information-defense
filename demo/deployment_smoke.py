@@ -326,11 +326,11 @@ def deployment_smoke(temp):
             require(cli.send(password)["role"] == "rw", "Local console has no write access")
 
         def recovery(cli):
-            violations = cli.send("integrity violations")["violations"]
+            violations = cli.send("integrity list")["violations"]
             require(any(row["path"] == str(fixture) for row in violations), "The controlled file was not listed")
-            report = cli.send("integrity restore --all")
+            report = cli.send(f"integrity restore --file {shlex.quote(str(fixture))}")
             require(str(fixture) in report["restored"] and not report["failed"], "Local repair did not restore the test file")
-            check = cli.send("integrity check")
+            check = cli.send("system integrity --check")
             require(check["ok"] and check["mode"] == "normal", "A verified restart did not open the gate")
             cli.send("logout")
             require(sha256(fixture.read_bytes()).hexdigest() == original, "The restored file differs from its reference")

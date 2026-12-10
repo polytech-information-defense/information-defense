@@ -15,6 +15,14 @@ def verify_operations(temp, browser, cli_socket, cli_user, admin_password, opera
         rule = reviewer.send("policy get 1")["rule"]
         require(rule["criteria"]["dst_port"] == ALLOW_PORT, "Failed to fetch an individual rule")
         reviewer.send("journal clear-packets --confirm", error="forbidden")
+        reviewer.send("log packets clear", error="forbidden")
+        require(reviewer.send("state table") == reviewer.send("state list"), "CLI state views differ")
+        reviewer.send("state set --enable=no", error="forbidden")
+        reviewer.send("state delete --all", error="forbidden")
+        require(reviewer.send("user list") == reviewer.send("account list"), "CLI account views differ")
+        require(reviewer.send("session list") == reviewer.send("account sessions"), "CLI session views differ")
+        reviewer.send("user delete --login admin", error="forbidden")
+        reviewer.send("session kill --id unknown", error="forbidden")
         reviewer.send(f"policy disable 1 --expected-version {version}", error="forbidden")
 
         updated = {**rule, "comment": "Обновление на стенде"}
@@ -39,18 +47,26 @@ def verify_operations(temp, browser, cli_socket, cli_user, admin_password, opera
 
         browser.api("POST", "/api/packets/clear", {"confirm": False}, status=400, error="confirmation_required")
         prior_packets = browser.api("GET", "/api/packets")["records"]
+        test_packets = [row for row in prior_packets if row["original"]
+                        and row["original"]["dst_port"] in (ALLOW_PORT, DENY_PORT)]
         prior_events = browser.api("GET", "/api/events?code=300")["records"]
-        require(len(prior_packets) == 2 and len(prior_events) == 2, "Missing baseline records")
+        require(len(test_packets) == 2 and len(prior_events) == 2, "Missing baseline records")
+        interval = "--start 2000-01-01T00:00:00Z --end 2100-01-01T00:00:00Z"
+        require(reviewer.send(f"log events --code 300 {interval}")["records"] == prior_events,
+                "CLI event time filters differ from the journal")
+        require(reviewer.send(f"log packets --in port1 --rule 1 --out port2 {interval}")["records"]
+                == [row for row in test_packets if row["action"] == "pass"],
+                "CLI packet filters differ from the journal")
         require(browser.api("GET", f"/api/packets?dst_port={DENY_PORT}&action=drop")["records"]
-                == [row for row in prior_packets if row["action"] == "drop"], "Combined web filters differ from journal")
+                == [row for row in test_packets if row["action"] == "drop"], "Combined web filters differ from journal")
         cleared = browser.request("POST", "/packets/clear", {"confirm": "yes"}, form=True)
         require(cleared["status"] == 303, "The web form did not clear the packet journal")
-        require(reviewer.send("log packets")["records"] == [] and
-                browser.api("GET", "/api/events?code=300")["records"] == prior_events,
+        require(all(not reviewer.send(f"log packets --dst-port {port}")["records"] for port in (ALLOW_PORT, DENY_PORT))
+                and browser.api("GET", "/api/events?code=300")["records"] == prior_events,
                 "Clearing packets changed the wrong journal")
         clear_audit = browser.api("GET", "/api/events?code=411")["records"]
         require(len(clear_audit) == 1 and clear_audit[0]["user"] == "operator"
-                and clear_audit[0]["details"]["deleted_count"] == len(prior_packets), "Missing clear audit")
+                and clear_audit[0]["details"]["deleted_count"] >= len(test_packets), "Missing clear audit")
         previous_limits = reviewer.send("journal limits")
         set_limits = browser.api("POST", "/api/journal-limits", {"packet_limit": 17})
         require(set_limits == {**previous_limits, "packet_limit": 17}
@@ -104,7 +120,24 @@ def verify_operations(temp, browser, cli_socket, cli_user, admin_password, opera
         require(cli.send("policy get 2")["rule"]["comment"] == replacement["comment"], "CLI edit was not applied")
         deleted = cli.send(f"policy delete 2 --expected-version {edited['version']}")
         require(len(cli.send("policy show")["filter"]) == 1, "The CLI did not delete the rule")
-        require(cli.send("journal clear-packets --confirm")["deleted_count"] == 0, "Empty packet journal reported a deletion")
+        audits = cli.send("log events --code 411")["records"]
+        cli.send("log packets clear", error="confirmation_required")
+        require(cli.send("log events --code 411")["records"] == audits, "Unconfirmed clear was applied")
+        cli.send("log packets clear --confirm")
+        require(len(cli.send("log events --code 411")["records"]) == len(audits) + 1,
+                "Confirmed clear was not audited")
+        require(cli.send("state set --enable=yes --udp=31")["timeouts"]["udp"] == 31,
+                "CLI state settings were not updated")
+        final_version = cli.send("policy show")["version"]
+        require(final_version == deleted["version"] + 1, "The state settings did not advance policy version")
+        require(cli.send("state delete --id missing")["removed"] == 0
+                and cli.send("state delete --all")["removed"] == 0, "Empty state table reported a deletion")
+        created = cli.send("user add --login cli-observer --role ro", secrets.token_urlsafe(24))
+        require(created["role"] == "ro", "CLI did not create an observer")
+        require(cli.send("user edit --login cli-observer --role rw")["role"] == "rw", "CLI did not edit the role")
+        cli.send("user delete --login cli-observer", error="confirmation_required")
+        require(cli.send("user delete --login cli-observer --confirm") == {"removed": 1},
+                "CLI did not delete the account after confirmation")
         expected = {301, 302, 303, 304, 411, 412, 413, 414, 415, 416}
 
         def observed_events():
@@ -114,13 +147,15 @@ def verify_operations(temp, browser, cli_socket, cli_user, admin_password, opera
         cli.send("logout")
 
     browser.api("POST", "/api/login", {"login": "operator", "password": operator_password})
-    require(browser.api("GET", "/api/policy")["version"] == deleted["version"],
+    require(browser.api("GET", "/api/policy")["version"] == final_version,
             "The browser did not observe the final CLI policy revision")
+    require(browser.api("GET", "/api/state-config")["timeouts"]["udp"] == 31,
+            "The browser did not observe the CLI state settings")
     browser.api("POST", "/api/logout", {})
     return {
-        "final_policy_version": deleted["version"],
+        "final_policy_version": final_version,
         "verified_operations_audit": sorted(seen),
-        "packets_cleared": len(prior_packets), "events_preserved": True,
+        "packets_cleared": clear_audit[0]["details"]["deleted_count"], "events_preserved": True,
         "cli_web_version_conflict_verified": True,
         "protected_admin_verified": True,
         "viewer_password_and_session_revocation_verified": True,

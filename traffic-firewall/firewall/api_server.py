@@ -39,6 +39,13 @@ class RequestError(ValueError):
         self.code = code
 
 
+def valid_port(value):
+    if isinstance(value, list):
+        return (len(value) == 2 and all(type(port) is int for port in value)
+                and 1 <= value[0] <= value[1] <= 65535)
+    return type(value) is int and 1 <= value <= 65535
+
+
 def match_criteria(criteria, ports: set[str], valid_fields: set[str]) -> MatchCriteria:
     if not isinstance(criteria, dict) or criteria.keys() - valid_fields:
         raise ValueError('Неизвестные критерии правила')
@@ -74,7 +81,9 @@ def match_criteria(criteria, ports: set[str], valid_fields: set[str]) -> MatchCr
             continue
         value = criteria[field]
         if field.endswith('_port'):
-            valid = proto in ('tcp', 'udp') and type(value) is int and 1 <= value <= 65535
+            valid = proto in ('tcp', 'udp') and valid_port(value)
+            if valid and isinstance(value, list):
+                criteria[field] = value.copy()
         else:
             valid = proto == 'icmp' and type(value) is int and 0 <= value <= 255
         if not valid:
@@ -111,23 +120,26 @@ def parse_rule(kind: str, data: dict, rule_id: int, ports: set[str]) -> FilterRu
             if to_ip is not None or to_port is not None:
                 raise ValueError('Правило skip не принимает to_ip или to_port')
         else:
-            if not isinstance(to_ip, str):
-                raise ValueError('Для translate требуется IPv4-адрес to_ip')
-            to_ip = str(ipaddress.IPv4Address(to_ip))
+            if to_ip is None and to_port is None:
+                raise ValueError('Для translate требуется to_ip или to_port')
+            if to_ip is not None:
+                if not isinstance(to_ip, str) or (to_ip == 'iface' and kind != 'snat'):
+                    raise ValueError('to_ip должен быть IPv4-адресом; iface допустим только для SNAT')
+                if to_ip != 'iface':
+                    to_ip = str(ipaddress.IPv4Address(to_ip))
             if match.proto is not None and match.proto not in PROTOCOLS.values():
                 raise ValueError('Трансляция доступна для TCP, UDP и ICMP Echo')
-            if to_port is not None and not (
-                match.proto in ('tcp', 'udp') and type(to_port) is int and 1 <= to_port <= 65535
-            ):
-                raise ValueError('to_port должен быть целым портом TCP/UDP от 1 до 65535')
+            if to_port is not None:
+                if match.proto not in ('tcp', 'udp') or not valid_port(to_port):
+                    raise ValueError('to_port должен быть портом или диапазоном TCP/UDP от 1 до 65535')
+                if isinstance(to_port, list):
+                    to_port = to_port.copy()
         if kind == 'dnat':
             return DnatRule(rule_id, active, match, action, to_ip, to_port, comment)
         outputs = [] if out_ifaces is None or out_ifaces == ['any'] else out_ifaces
         return SnatRule(rule_id, active, match, action, to_ip, to_port, comment, out_ifaces=outputs)
 
     action = Action(data.get('action', 'drop'))
-    if action not in (Action.FORWARD, Action.DROP) or data.get('jump_to') is not None:
-        raise ValueError('Действие правила должно быть forward или drop')
     journal = data.get('log', False)
     if type(journal) is not bool:
         raise ValueError('log должен быть логическим значением')
@@ -135,15 +147,17 @@ def parse_rule(kind: str, data: dict, rule_id: int, ports: set[str]) -> FilterRu
     if action == Action.FORWARD:
         check_ports(out_ifaces, ports, 'out_ifaces')
     elif out_ifaces != []:
-        raise ValueError('Для drop список out_ifaces должен быть пустым')
+        raise ValueError('out_ifaces допустим только для действия forward')
     match = match_criteria(criteria, ports, CRITERIA_FIELDS)
     stateful = data.get('stateful', False)
     if type(stateful) is not bool:
         raise ValueError('stateful должен быть логическим значением')
-    if stateful and (action != Action.FORWARD or len(out_ifaces) != 1 or match.proto not in ('tcp', 'udp')):
-        raise ValueError('Для контроля состояний нужен TCP или UDP и правило forward с одним выходом')
-    return FilterRule(rule_id, active, match, action, out_ifaces=out_ifaces,
-                      stateful=stateful, log=journal, comment=comment)
+    if stateful and (action != Action.FORWARD or len(out_ifaces) != 1 or match.proto not in ('tcp', 'udp', 'icmp')):
+        raise ValueError('Для контроля состояний нужен TCP, UDP или ICMP и правило forward с одним выходом')
+    rule = FilterRule(rule_id, active, match, action, out_ifaces=out_ifaces,
+                      jump_to=data.get('jump_to'), stateful=stateful, log=journal, comment=comment)
+    rule.validate_jump()
+    return rule
 
 
 def check_ports(values, known: set[str], field: str):
@@ -200,7 +214,7 @@ class UnixRequestHandler(socketserver.StreamRequestHandler):
 
 class ApiServer:
     def __init__(self, policy_engine, socket_path, config_manager, config, ports, policy_lock, journal,
-                 *, integrity_controlled=False, hold_for_management=False):
+                 *, integrity_controlled=False, hold_for_management=False, discard_fragments=None):
         self.policy_engine = policy_engine
         self.socket_path = Path(socket_path)
         self.config_manager = config_manager
@@ -209,6 +223,8 @@ class ApiServer:
         self.policy_lock = policy_lock
         self.journal = journal
         self.connections = ConnectionTable(config.get('conntrack', {}))
+        self.parse_errors = dict.fromkeys(ports, 0)
+        self.discard_fragments = discard_fragments
         self.integrity_controlled = integrity_controlled
         self.emergency = integrity_controlled
         self.startup_held = True if hold_for_management else None
@@ -264,7 +280,8 @@ class ApiServer:
         if command == 'get_status':
             if params:
                 raise ValueError('Команда get_status не принимает параметры')
-            state = {'emergency': self.emergency, 'version': engine.policy_version}
+            state = {'emergency': self.emergency, 'version': engine.policy_version,
+                     'lost_packet_records': self.journal.lost_packet_records, 'parse_errors': self.parse_errors.copy()}
             if self.startup_held is not None:
                 state['startup_held'] = self.startup_held
             return state
@@ -288,6 +305,8 @@ class ApiServer:
             self.emergency = params['enabled']
             if self.emergency:
                 self.connections.clear()
+                if self.discard_fragments is not None:
+                    self.discard_fragments()
             return {'enabled': self.emergency}
         if command == 'get_policy':
             policy = engine.get_policy()
@@ -463,6 +482,10 @@ class ApiServer:
                 numbers = [rule.id for rule in rules]
                 rules.insert(position - 1, rules.pop(index))
                 rules = [replace(rule, id=number) for rule, number in zip(rules, numbers)]
+                if kind == 'filter':
+                    # jump_to задаёт числовую границу просмотра, даже если такого номера нет.
+                    for rule in rules:
+                        rule.validate_jump()
                 details['previous_rule_id'] = rule_id
                 details['position'] = position
                 rule_id = rules[position - 1].id

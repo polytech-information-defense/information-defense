@@ -86,41 +86,116 @@ logout
 `policy enable`, `policy disable`, `policy move` и `policy delete`
 также принимают номер правила, тип таблицы и ожидаемую версию.
 
+Команды `rule` работают с тремя таблицами: `filter`, `dnat` и `snat`.
+`rule show --type filter` возвращает правила и версию политики. Если
+версия равна 1, учебное правило для диапазона портов можно добавить так:
+
+```text
+rule add --expected-version 1 --action pass --in port1 --proto udp --dst-port 9000-9010 --out port2
+```
+
+`rule edit --num ID --expected-version V` меняет указанные поля. Значение
+`any` сбрасывает критерий. `rule delete` и `rule toggle` принимают тот же
+номер и версию. `rule renumber --old ID --position POS --expected-version V`
+перемещает правило на позицию с отсчётом от 1. `--action jump --jump ID`
+продолжает просмотр с указанной числовой границы. Тип таблицы передаётся
+через `--type`. [Справочник аргументов](../docs/CLI-Спецификация/management-commands.md#правила-и-аргументы).
+
+У `log events` и `log packets` границы времени задаются через
+`--start` и `--end` в ISO 8601 с часовым смещением. `log packets` принимает
+`--in`, `--out` и `--rule` для фильтрации по портам и номеру правила.
+Поддерживаются также прежние имена этих параметров.
+
+В интерактивном сеансе `log packets clear` запрашивает подтверждение
+`y/n`. В скрипте используйте `log packets clear --confirm` или
+`journal clear-packets --confirm`. Очистка доступна с правами ЧЗ.
 Настройки хранения доступны через `journal limits` и
-`journal set-limits --packet-limit 10000`. Для удаления записей о пакетах
-используйте `journal clear-packets --confirm`.
-Команда `account sessions` показывает идентификаторы сеансов для
-`account revoke SESSION_ID --confirm`. Для удаления записи нужна
-`account delete LOGIN --confirm`. `account password` запрашивает текущий
-и новый пароли, после смены нужно войти заново.
+`journal set-limits --packet-limit 10000`.
+
+В авторизованном сеансе `state config` показывает настройки контроля
+состояний, а `state table` выводит записи. Например,
+`state set --enable yes --udp 30` включает контроль и задаёт тайм-аут UDP
+в секундах. Скопируйте `entry_id` из таблицы для `state delete --id ENTRY_ID`.
+`state delete --all` очищает всю таблицу. Изменения требуют прав ЧЗ.
+Работают и прежние формы, включая `state list` и `state clear`.
+
+Для просмотра учётных записей используйте `user list`. Создание записи
+`user add --login NAME --role ro` запрашивает пароль скрытым вводом.
+Для изменения роли используйте `user edit --login NAME --role rw`, для
+сброса пароля добавьте `--reset-password`. `user passwd` запрашивает
+текущий и новый пароли. После смены своего пароля войдите заново.
+
+`session list` показывает публичные идентификаторы сеансов. Команды
+`session kill --id SESSION_ID` и `user delete --login NAME` требуют ЧЗ и
+подтверждения `y/n`. В скрипте передайте `--confirm`. Прежние формы
+`account sessions`, `account revoke SESSION_ID --confirm` и
+`account delete NAME --confirm` также доступны.
+
+При вводе из файла или канала пароль передаётся отдельной строкой после
+`user add` и `user edit --reset-password`. После `user passwd`
+передаются две строки, текущий пароль и новый.
 
 Чтобы сохранить действующую конфигурацию и применить её позднее, используйте
 следующие команды в авторизованном сеансе:
 
 ```text
-config show current
+config show
 config save
-config show saved
-config apply saved --expected-version 6 --confirm
+config show --saved
+config apply
 ```
 
-Перед применением возьмите актуальную версию `policy_version` из
-`config show current`. Для применения заводских настроек укажите `default`
-вместо `saved`. Пользователь с ролью `ro` может просматривать снимки.
-Сохранение и применение доступны роли `rw`. Расположение файла снимка задаётся
-параметром `--config-file` при запуске службы управления. Прогон с CLI и вебом
+Для применения заводских настроек используйте `config default`. Обе команды
+получают текущую версию политики и запрашивают `y/n`. Если политика меняется
+во время подтверждения, операция отклоняется. В сценариях добавьте
+`--confirm` и при необходимости укажите заранее проверенную версию через
+`--expected-version`. Прежние команды `config show saved` и
+`config apply saved|default --expected-version V --confirm` также доступны.
+Роль ТЧ может просматривать снимки. Сохранение и применение требуют ЧЗ.
+Расположение файла снимка задаётся параметром `--config-file`. Прогон с CLI и вебом
 описан в [руководстве стенда](../demo/README.md#сохранение-и-применение-конфигурации).
 
 При запуске управления с `--network-port` команды `interface` и `route`
 показывают и меняют настройки портов в выделенном сетевом пространстве имён.
-Снимки конфигурации включают параметры управляемых портов и маршрутов.
+Для просмотра используйте `interface show [--name PORT]` и `system route`.
+С правами ЧЗ можно выполнить `interface set --name PORT --state up`,
+`interface ip --name PORT --set IPv4/PREFIX` или `interface ip --name PORT --del`.
+Маршруты добавляются и удаляются через `system route --add CIDR --port PORT`
+и `system route --del CIDR --port PORT`. Если у маршрута есть шлюз,
+укажите тот же `--gw IPv4` при удалении. Снимки конфигурации включают
+параметры управляемых портов и маршрутов. Прежние формы также доступны.
 [Команды и стендовая проверка](../demo/README.md#интерфейсы-и-маршруты).
 
-Группа `integrity` доступна в авторизованном CLI. `integrity status` показывает
-режим, `integrity check` выполняет проверку. В аварийном режиме локальный CLI
-с правом записи предоставляет `integrity violations`, `integrity restore --all`
-и повторную проверку. В разделе «Целостность» веб-интерфейса в штатном режиме
-доступны статус и запуск проверки. Право ЧЗ позволяет менять период.
+`system integrity` показывает состояние, `system integrity --check` запускает
+проверку. В аварийном режиме через локальный CLI с правами ЧЗ доступны
+`integrity list`, `integrity restore --file /ABSOLUTE/PATH` или
+`integrity restore --all`, а затем повторная проверка. Прежние команды
+`integrity status`, `integrity check`, `integrity violations` и
+`integrity restore --path /ABSOLUTE/PATH` также работают. В штатном режиме
+веб-интерфейс позволяет просмотреть состояние и запустить проверку.
+Право ЧЗ позволяет менять период.
+
+### Системные команды
+
+`system time` показывает дату и время устройства с часовым поясом.
+`system info` показывает модель и загрузку CPU, память, интерфейсы,
+доступность подсистем и число потерянных или неподтверждённых записей о
+пакетах с момента запуска фильтра. В веб-интерфейсе эти данные находятся на
+странице «Система».
+
+`system params` показывает действующие параметры. ЧЗ позволяет менять их
+через `--session-timeout MIN`, `--log-size MB` и `--integrity-period MIN`.
+`--log-size` задаёт каждому журналу отдельный предел в МБ. Учитывается объём
+записей в UTF-8. Лимиты количества записей действуют одновременно.
+`config save` сохраняет действующие параметры в снимке.
+
+На устройстве с systemd параметр запуска управления `--system-control`
+включает действия ЧЗ: `system time --set "YYYY-MM-DD HH:MM:SS"`,
+`system subsys --reboot NAME`, `system shutdown` и `system reboot`.
+Для службы с нестандартным именем задайте `--system-unit NAME=UNIT.service`.
+Допустимые имена подсистем — `filter`, `log`, `management`, `integrity`.
+Операции с питанием требуют `y/n` в терминале или `--confirm` в сценарии.
+Ответ `accepted: true` означает, что systemd принял запрос.
 
 SSH передаёт сеанс в тот же CLI через отдельный сокет `--ssh-socket`.
 Сокет принимает подключения только от заданного UID службы SSH. В журнале
@@ -194,12 +269,14 @@ python -m cli.live --json log packets --address-view translated --dst-ip 198.51.
 
 ### Контроль состояний
 
-`--stateful` включает отслеживание для разрешающего правила фильтрации TCP
-или UDP. Настройки и фактические записи доступны через группу `state`.
+`--stateful` в группе `policy` включает отслеживание для разрешающего правила
+TCP или UDP. Для ICMP Echo используется `rule add --action pass --proto icmp
+--stateful yes` с указанием входа, выхода и версии политики. Настройки
+и фактические записи доступны через группу `state`.
 `state set` меняет указанные параметры. Тайм-ауты задаются в секундах.
 Кроме `--udp-timeout`, доступны `--tcp-syn-timeout`, `--tcp-other-timeout`,
 `--tcp-established-timeout` и `--icmp-timeout` согласно API фильтрации.
-Параметр ICMP сохраняется в конфигурации для будущей поддержки Echo.
+`--icmp-timeout` задаёт срок состояния ICMP Echo. В таблице виден `icmp_id`.
 
 ```bash
 python -m cli.live --json state config

@@ -17,6 +17,7 @@ from pathlib import Path
 from .accounts import Accounts, MAX_PASSWORD_BYTES
 from .broker import Broker, LOG, MAX_REPLY, Rejected, error_response, peer_uid
 from .network import Network
+from .system import System
 
 MAX_REQUEST = 64 * 1024
 MAX_CLIENTS = 32
@@ -54,7 +55,7 @@ class Clients:
             else:
                 try:
                     command = request.get('command') if isinstance(request, dict) else None
-                    timeout = 28.0 if command in ('integrity_check', 'restore') else 12.0
+                    timeout = 28.0 if command in ('integrity_check', 'restore', 'set_system_params') else 12.0
                     reply = await asyncio.wait_for(
                         self.broker.respond(request, uid, iface, trusted_adapter=expected_uid is not None),
                         timeout=timeout,
@@ -134,7 +135,8 @@ async def serve(args):
     if network is not None:
         await network.current()
     broker = Broker(accounts, args.filter_socket, args.log_socket, args.integrity_socket,
-                    args.idle_seconds, args.config_file, network, finish_filter_startup=args.finish_filter_startup)
+                    args.idle_seconds, args.config_file, network, finish_filter_startup=args.finish_filter_startup,
+                    system=System(enabled=args.system_control, units=args.system_units))
     await broker.restore_saved_at_startup()
     if args.finish_filter_startup:
         await broker.complete_filter_startup()
@@ -208,6 +210,10 @@ def main(argv=None):
     parser.add_argument('--config-file', type=Path, help='Файл сохранённой конфигурации (по умолчанию рядом с базой)')
     parser.add_argument('--network-port', action='append', metavar='PORT=IFNAME', default=[],
                         help='Управляемый интерфейс в сетевом пространстве имён экрана, можно повторять')
+    parser.add_argument('--system-control', action='store_true',
+                        help='Включить изменение времени и управление systemd на устройстве')
+    parser.add_argument('--system-unit', action='append', metavar='SUBSYSTEM=UNIT', default=[],
+                        help='Сопоставить подсистему со службой systemd')
     parser.add_argument('--client-gid', required=True, type=int)
     parser.add_argument('--web-client-gid', type=int)
     parser.add_argument('--web-client-uid', type=int, help='UID доверенного адаптера HTTPS с фиксацией IP')
@@ -223,6 +229,12 @@ def main(argv=None):
         if not delimiter or not port or not device or port in args.network_ports:
             parser.error('--network-port требует уникальное соответствие PORT=IFNAME')
         args.network_ports[port] = device
+    args.system_units = {}
+    for item in args.system_unit:
+        subsystem, delimiter, unit = item.partition('=')
+        if not delimiter or not subsystem or not unit or subsystem in args.system_units:
+            parser.error('--system-unit требует уникальное соответствие SUBSYSTEM=UNIT')
+        args.system_units[subsystem] = unit
     if args.config_file is None:
         args.config_file = args.database.with_suffix('.config.json')
     if not 1 <= args.idle_seconds <= 86400:

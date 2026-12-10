@@ -39,10 +39,11 @@ pre { overflow-wrap: anywhere; white-space: pre-wrap; margin: .4rem 0; }
 
 NAV = {"/": "Политика", "/events": "Журнал событий", "/packets": "Журнал пакетов",
        "/states": "Состояния", "/network": "Сеть", "/config": "Конфигурация",
-       "/integrity": "Целостность", "/accounts": "Администраторы"}
+       "/integrity": "Целостность", "/system": "Система", "/accounts": "Администраторы"}
 ROLE = {"ro": "Только чтение", "rw": "Чтение и запись"}
 ACTION = {"forward": "Передать", "pass": "Передан", "drop": "Удалить", "translate": "Преобразовать", "skip": "Пропустить NAT"}
 PORTS = tuple(f"port{index}" for index in range(1, 7))
+SYSTEM_UNITS = {"filter": "Фильтрация", "log": "Регистрация", "management": "Управление", "integrity": "Целостность"}
 
 
 def page(title, content, *, identity=None, active=None):
@@ -90,6 +91,8 @@ def policy(identity, result):
         outlets = ", ".join(rule.get("out_ifaces", [])) or "—"
         active = "Да" if rule.get("active", True) else "Нет"
         action = ACTION.get(rule.get("action"), rule.get("action", "—"))
+        if rule.get("action") == "jump":
+            action = f"Перейти к правилу с номера {rule['jump_to']}"
         filter_rows.append((rule["id"], active, match, action, outlets))
     content = (f'<p class="muted">Версия политики {version}</p><section><h2>Правила фильтрации</h2>'
                + table(("№", "Включено", "Условия", "Действие", "Выходы"), filter_rows) + '</section>')
@@ -245,9 +248,9 @@ def journal(path, identity, result, limits=None):
 
 
 def states(identity, result, settings):
-    columns = ("Идентификатор", "Протокол", "Состояние TCP", "Правило", "DNAT", "SNAT",
+    columns = ("Идентификатор", "Протокол", "Состояние TCP", "ID ICMP", "Правило", "DNAT", "SNAT",
                "До NAT", "После NAT", "Вход и выход", "Создан", "Осталось, с")
-    rows = [(row.get("entry_id", "—"), row.get("proto", "—"), row.get("tcp_state") or "—",
+    rows = [(row.get("entry_id", "—"), row.get("proto", "—"), row.get("tcp_state") or "—", row.get("icmp_id", "—"),
              row.get("rule_id", "—"), row.get("dnat_rule_id") or "—", row.get("snat_rule_id") or "—",
              endpoints(row.get("original")), endpoints(row.get("translated")),
              f'{row.get("in_port", "—")} → {row.get("out_port", "—")}',
@@ -279,6 +282,54 @@ def integrity(identity, status):
         content += form("/integrity/period", field("Период, мин", "period_min", kind="number", required=True),
                         "Сохранить период")
     return page(NAV["/integrity"], content + '</section>', identity=identity, active="/integrity")
+
+
+def system(identity, info, clock, settings):
+    cpu, memory = info["cpu"], info["memory"]
+    usage = cpu["usage_percent"]
+    losses = info["lost_packet_records"]
+    rows = [
+        ("Дата и время", clock["time"]),
+        ("Часовой пояс", clock["timezone"]),
+        ("Процессор", cpu["model"] or "Недоступно"),
+        ("Загрузка процессора", "Недоступно" if usage is None else f"{usage:.1f} %"),
+        ("Память", f'{memory["used_bytes"] / 2**20:.1f} из {memory["total_bytes"] / 2**20:.1f} МиБ'),
+        ("Потерянные записи о пакетах", "Недоступно" if losses is None else losses),
+    ]
+    content = '<section><h2>Состояние</h2>' + table(("Показатель", "Значение"), rows) + '</section>'
+    unit_rows = [(label, "Работает" if info["subsystems"][key] == "active" else "Недоступна")
+                 for key, label in SYSTEM_UNITS.items()]
+    content += '<section><h2>Подсистемы</h2>' + table(("Подсистема", "Состояние"), unit_rows) + '</section>'
+    interface_rows = [(item.get("port", "—"), item.get("ifname", "—"), link_status(item.get("admin_up")),
+                       link_status(item.get("link_up")), ", ".join(item.get("ipv4") or ()) or "—")
+                      for item in info["interfaces"]]
+    content += '<section><h2>Интерфейсы</h2>' + table(
+        ("Порт", "Интерфейс Linux", "Включён", "Есть связь", "IPv4"), interface_rows) + '</section>'
+    params = [('Тайм-аут сеанса, с', settings['session_timeout_s']),
+              ('Лимит каждого журнала, МБ', settings['log_size_mb']),
+              ('Период проверки целостности, мин', settings['integrity_period_min'])]
+    content += '<section><h2>Параметры</h2>' + table(
+        ("Параметр", "Значение"), [(label, "—" if value is None else value) for label, value in params])
+    if identity["role"] == "rw":
+        fields = field("Тайм-аут сеанса, мин", "session_timeout_min", kind="number")
+        fields += field("Лимит каждого журнала, МБ", "log_size_mb", kind="number")
+        fields += field("Период целостности, мин", "integrity_period_min", kind="number")
+        content += form("/system/params", fields, "Сохранить параметры")
+    content += '</section>'
+    if identity["role"] == "rw":
+        content += system_controls()
+    return page(NAV["/system"], content, identity=identity, active="/system")
+
+
+def system_controls():
+    clock = field("Дата и время устройства (ГГГГ-ММ-ДД ЧЧ:ММ:СС)", "time", required=True)
+    unit = select_field("Подсистема", "subsystem", SYSTEM_UNITS.items())
+    content = '<section><h2>Управление устройством</h2>'
+    content += form("/system/time", clock, "Установить время")
+    content += form("/system/restart", unit, "Перезапустить подсистему")
+    content += form("/system/reboot", confirmation("Подтверждаю перезагрузку устройства"), "Перезагрузить")
+    content += form("/system/shutdown", confirmation("Подтверждаю выключение устройства"), "Выключить")
+    return content + '</section>'
 
 
 def configuration(identity, source, result):
@@ -323,11 +374,11 @@ def network(identity, interfaces=None, routes=None):
     port_rows = [
         (item["port"], item["ifname"], item["mac"] or "—", link_status(item["admin_up"]),
          link_status(item["link_up"]), item["speed_mbps"] or "—", ", ".join(item["ipv4"]) or "—",
-         item["rx_packets"], item["tx_packets"])
+         item["rx_packets"], item["tx_packets"], item.get("parse_errors", "—"))
         for item in ports
     ]
     port_columns = ("Порт", "Интерфейс Linux", "MAC", "Включён", "Есть связь",
-                    "Мбит/с", "IPv4", "Принято", "Передано")
+                    "Мбит/с", "IPv4", "Принято", "Передано", "Ошибки разбора")
     route_rows = [(route["destination"], route["gateway"] or "—", route["port"],
                    "Управление" if route["managed"] else "Автоматически")
                   for route in routes["routes"]]

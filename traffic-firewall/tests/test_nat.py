@@ -100,6 +100,7 @@ class TestLabNat(unittest.TestCase):
         daemon.journal = journal = Mock()
         for port in ('port2', 'port3'):
             daemon.packet_handlers[port] = Mock()
+            daemon.packet_handlers[port].mtu.return_value = 1500
         ethernet = Ether(src='02:00:00:00:00:01', dst='02:00:00:00:00:02')
         ip = IP(src='192.0.2.1', dst='192.0.2.99')
         frame = bytes(ethernet / ip / UDP(sport=6543, dport=9000) / b'lab')

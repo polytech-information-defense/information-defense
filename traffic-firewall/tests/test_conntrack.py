@@ -124,6 +124,7 @@ class TestLiveConntrack(unittest.TestCase):
                                     self.path / 'log.sock', integrity_controlled=True)
         for port in self.ports:
             self.daemon.packet_handlers[port] = Mock()
+            self.daemon.packet_handlers[port].mtu.return_value = 1500
         self.daemon.journal = self.daemon.api_server.journal = self.journal = Mock()
         self.call('set_emergency', {'enabled': False}, {'subsystem': 'integrity'})
         self.call('set_conntrack_config', {'enabled': True, 'timeouts': {'udp': 2}})

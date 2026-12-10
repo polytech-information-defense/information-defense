@@ -77,6 +77,13 @@ class Journal:
         with closing(self.connect()) as connection:
             connection.execute("PRAGMA journal_mode=WAL").fetchone()
             with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS journal_usage (
+                        name TEXT PRIMARY KEY NOT NULL,
+                        payload_bytes INTEGER NOT NULL
+                    )
+                """)
                 for table in ("events", "packets"):
                     connection.execute(f"""
                         CREATE TABLE IF NOT EXISTS {table} (
@@ -86,6 +93,7 @@ class Journal:
                         )
                     """)
                     connection.execute(f"CREATE INDEX IF NOT EXISTS {table}_time ON {table}(time_utc)")
+                    self._track_usage(connection, table)
                 connection.execute("""
                     CREATE TABLE IF NOT EXISTS limits (
                         name TEXT PRIMARY KEY NOT NULL,
@@ -98,6 +106,27 @@ class Journal:
     def connect(self):
         return sqlite3.connect(self.path, timeout=5.0)
 
+    @staticmethod
+    def _track_usage(connection, table):
+        # Backfill existing journals once. Updates share the writes' transaction.
+        connection.execute(f"""
+            INSERT INTO journal_usage(name, payload_bytes)
+            SELECT ?, (SELECT COALESCE(SUM(length(CAST(payload AS BLOB))), 0) FROM {table})
+            WHERE NOT EXISTS (SELECT 1 FROM journal_usage WHERE name = ?)
+        """, (table, table))
+        for operation, change in (
+            ("INSERT", "length(CAST(NEW.payload AS BLOB))"),
+            ("DELETE", "-length(CAST(OLD.payload AS BLOB))"),
+            ("UPDATE OF payload", "length(CAST(NEW.payload AS BLOB)) - length(CAST(OLD.payload AS BLOB))"),
+        ):
+            trigger = operation.split()[0].lower()
+            connection.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS {table}_usage_{trigger} AFTER {operation} ON {table}
+                BEGIN
+                    UPDATE journal_usage SET payload_bytes = payload_bytes + ({change}) WHERE name = '{table}';
+                END
+            """)
+
     def log_event(self, params):
         at, payload = records.event(params)
         if payload["code"] in (411, 600) or payload["subsystem"] == "logging":
@@ -108,8 +137,11 @@ class Journal:
         return self._append("packets", *records.packet(params))
 
     @staticmethod
-    def _insert(connection, table, time_utc, payload):
-        body = json.dumps(payload, allow_nan=False, separators=(",", ":"))
+    def _payload_json(payload):
+        return json.dumps(payload, allow_nan=False, separators=(",", ":"))
+
+    @staticmethod
+    def _insert(connection, table, time_utc, body):
         cursor = connection.execute(
             f"INSERT INTO {table}(time_utc, payload) VALUES (?, ?)", (time_utc, body)
         )
@@ -117,7 +149,7 @@ class Journal:
 
     def _append(self, table, time_utc, payload):
         with closing(self.connect()) as connection, connection:
-            record_id = self._insert(connection, table, time_utc, payload)
+            record_id = self._insert(connection, table, time_utc, self._payload_json(payload))
             limits = self._read_limits(connection)
             self._rotate(connection, limits, check_packets=table == "packets", check_events=table == "events")
         return {"record_id": record_id}
@@ -127,31 +159,68 @@ class Journal:
         return dict(connection.execute("SELECT name, value FROM limits"))
 
     @staticmethod
-    def _trim(connection, table, limit):
+    def _trim(connection, table, limit, max_bytes):
         # Удаляем префикс по ID. При нехватке записей подзапрос возвращает null.
-        return connection.execute(f"""
+        count = connection.execute(f"""
             DELETE FROM {table} WHERE record_id <= (
                 SELECT record_id FROM {table} ORDER BY record_id DESC LIMIT 1 OFFSET ?
             )
         """, (limit,)).rowcount
+        if max_bytes is None:
+            return count
+        size, = connection.execute("SELECT payload_bytes FROM journal_usage WHERE name = ?", (table,)).fetchone()
+        excess = size - max_bytes
+        if excess <= 0:
+            return count
+        oldest = f"SELECT record_id, length(CAST(payload AS BLOB)) FROM {table} ORDER BY record_id"
+        with closing(connection.execute(oldest)) as rows:
+            for record_id, payload_bytes in rows:
+                excess -= payload_bytes
+                if excess <= 0:
+                    break
+        return count + connection.execute(f"DELETE FROM {table} WHERE record_id <= ?", (record_id,)).rowcount
+
+    @staticmethod
+    def _audit_payload(at, code, description, details, actor=None):
+        return {
+            "time": at, "code": code, "description": description, "success": True,
+            "subsystem": "logging", "details": details, **(actor or {}),
+        }
 
     def _audit(self, connection, code, description, details, actor=None):
         at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-        self._insert(connection, "events", at, {
-            "time": at, "code": code, "description": description, "success": True,
-            "subsystem": "logging", "details": details, **(actor or {}),
-        })
+        body = self._payload_json(self._audit_payload(at, code, description, details, actor))
+        self._insert(connection, "events", at, body)
 
     def _rotate(self, connection, limits, *, check_packets=False, check_events=True):
-        packet_count = self._trim(connection, "packets", limits["packet_limit"]) if check_packets else 0
+        max_bytes = limits.get("max_bytes")
+        packet_count = self._trim(connection, "packets", limits["packet_limit"], max_bytes) if check_packets else 0
         event_count = 0
         if check_events or packet_count:
-            event_count = self._trim(connection, "events", limits["event_limit"] - bool(packet_count))
+            event_count = self._trim(connection, "events", limits["event_limit"], max_bytes)
         if event_count or packet_count:
-            if not packet_count:
-                event_count += self._trim(connection, "events", limits["event_limit"] - 1)
-            self._audit(connection, 600, "Удалены старые записи по лимиту журнала",
-                        {"deleted_count": {"events": event_count, "packets": packet_count}})
+            self._audit_rotation(connection, limits["event_limit"], max_bytes, event_count, packet_count)
+
+    def _audit_rotation(self, connection, event_limit, max_bytes, event_count, packet_count):
+        at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        # Reserve space for one notice and include those evictions in its count.
+        connection.execute("SAVEPOINT rotation_notice")
+        while True:
+            body = self._payload_json(self._audit_payload(
+                at, 600, "Удалены старые записи по лимиту журнала",
+                {"deleted_count": {"events": event_count, "packets": packet_count}},
+            ))
+            remaining = None if max_bytes is None else max_bytes - len(body.encode("utf-8"))
+            if remaining is not None and remaining < 0:
+                # The cap cannot hold the notice itself. Keep any ordinary records that still fit.
+                connection.execute("ROLLBACK TO rotation_notice")
+                break
+            removed = self._trim(connection, "events", event_limit - 1, remaining)
+            if not removed:
+                self._insert(connection, "events", at, body)
+                break
+            event_count += removed
+        connection.execute("RELEASE rotation_notice")
 
     def clear_packets(self, params, actor):
         records.fields(params, set())
@@ -167,18 +236,28 @@ class Journal:
             return self._read_limits(connection)
 
     def set_params(self, params, actor):
-        records.fields(params, set(), DEFAULT_LIMITS)
+        records.fields(params, set(), {*DEFAULT_LIMITS, "max_bytes"})
         if not params:
             raise records.InvalidParams("Укажите хотя бы один лимит")
         for key, value in params.items():
-            records.integer(value, key, MIN_LIMITS[key], MAX_LIMIT)
+            if key == "max_bytes":
+                if value is not None:
+                    records.integer(value, key, minimum=1)
+            else:
+                records.integer(value, key, MIN_LIMITS[key], MAX_LIMIT)
         with closing(self.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             old = self._read_limits(connection)
             limits = {**old, **params}
+            if limits.get("max_bytes") is None:
+                limits.pop("max_bytes", None)
             if limits != old:
-                connection.executemany("UPDATE limits SET value = ? WHERE name = ?",
-                                       ((value, key) for key, value in params.items()))
+                connection.executemany("""
+                    INSERT INTO limits(name, value) VALUES (?, ?)
+                    ON CONFLICT(name) DO UPDATE SET value = excluded.value
+                """, ((key, value) for key, value in params.items() if value is not None))
+                if "max_bytes" in old and "max_bytes" not in limits:
+                    connection.execute("DELETE FROM limits WHERE name = 'max_bytes'")
                 self._audit(connection, 416, "Изменение лимитов регистрации", {"old": old, "new": limits}, actor)
                 self._rotate(connection, limits, check_packets=True)
         return limits
